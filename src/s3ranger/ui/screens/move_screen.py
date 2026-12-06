@@ -1,5 +1,6 @@
 """Move/Copy screen for selecting destination in S3Ranger."""
 
+from concurrent.futures import ThreadPoolExecutor
 import threading
 
 from textual.app import ComposeResult
@@ -9,7 +10,10 @@ from textual.reactive import reactive
 from textual.screen import Screen
 from textual.widgets import Footer, Label, ListView
 
+from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import S3
+from s3ranger.ui.constants import MAX_TRANSFER_WORKERS
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets.bucket_list import BucketList
 from s3ranger.ui.widgets.object_list import ObjectList
 from s3ranger.ui.widgets.title_bar import TitleBar
@@ -221,55 +225,80 @@ class MoveScreen(Screen[bool]):
         self.is_processing = True
 
         # Execute move/copy in background thread
-        thread = threading.Thread(target=self._execute_operation, daemon=True)
+        app = self.app
+        thread = threading.Thread(target=self._execute_operation, args=(app,), daemon=True)
         thread.start()
 
-    def _execute_operation(self) -> None:
-        """Execute the move or copy operation in background thread."""
+    def _execute_operation(self, app=None) -> None:
+        """Execute the move or copy operation concurrently in background thread."""
+        target_app = app or self.app
         try:
             operation_name = "move" if self.is_move else "copy"
 
-            # Map operation type and object type to the appropriate S3 method
-            operations = {
-                (True, True): S3.move_directory,    # move folder
-                (True, False): S3.move_file,        # move file
-                (False, True): S3.copy_directory,   # copy folder
-                (False, False): S3.copy_file,       # copy file
-            }
+            folders = [obj for obj in self.selected_objects if obj.get("is_folder", False)]
+            files = [obj for obj in self.selected_objects if not obj.get("is_folder", False)]
+            batch_move_files = self.is_move and len(files) > 1
 
-            for obj in self.selected_objects:
+            tasks = []
+            for obj in folders:
+                source_prefix = f"{self.source_prefix}{obj['key']}".rstrip("/") + "/"
+                dest_prefix = f"{self.destination_prefix}{obj['key']}".rstrip("/") + "/"
+                folder_op = S3.move_directory if self.is_move else S3.copy_directory
+                tasks.append(
+                    lambda fn=folder_op, sp=source_prefix, dp=dest_prefix: fn(
+                        source_s3_bucket=self.source_bucket,
+                        source_s3_prefix=sp,
+                        destination_s3_bucket=self.destination_bucket,
+                        destination_s3_prefix=dp,
+                    )
+                )
+
+            copied_source_keys: list[str] = []
+            for obj in files:
                 source_key = f"{self.source_prefix}{obj['key']}"
                 dest_key = f"{self.destination_prefix}{obj['key']}"
-                is_folder = obj.get("is_folder", False)
-
-                # Get the appropriate operation function
-                operation_func = operations[(self.is_move, is_folder)]
-
-                # Call with appropriate parameters based on whether it's a file or folder
-                if is_folder:
-                    operation_func(
-                        source_s3_bucket=self.source_bucket,
-                        source_s3_prefix=source_key.rstrip("/") + "/",
-                        destination_s3_bucket=self.destination_bucket,
-                        destination_s3_prefix=dest_key.rstrip("/") + "/",
+                if batch_move_files:
+                    copied_source_keys.append(source_key)
+                    tasks.append(
+                        lambda sk=source_key, dk=dest_key: S3.copy_file(
+                            source_s3_bucket=self.source_bucket,
+                            source_s3_key=sk,
+                            destination_s3_bucket=self.destination_bucket,
+                            destination_s3_key=dk,
+                        )
                     )
                 else:
-                    operation_func(
-                        source_s3_bucket=self.source_bucket,
-                        source_s3_key=source_key,
-                        destination_s3_bucket=self.destination_bucket,
-                        destination_s3_key=dest_key,
+                    file_op = S3.move_file if self.is_move else S3.copy_file
+                    tasks.append(
+                        lambda fn=file_op, sk=source_key, dk=dest_key: fn(
+                            source_s3_bucket=self.source_bucket,
+                            source_s3_key=sk,
+                            destination_s3_bucket=self.destination_bucket,
+                            destination_s3_key=dk,
+                        )
                     )
 
-            # Success
+            worker_count = min(MAX_TRANSFER_WORKERS, max(1, len(tasks)))
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futures = [executor.submit(task) for task in tasks]
+                for future in futures:
+                    future.result()
+
+            if batch_move_files:
+                errors = S3.delete_files(bucket_name=self.source_bucket, keys=copied_source_keys)
+                if errors:
+                    raise RuntimeError(f"Failed to delete {len(errors)} source files after move")
+
+            listing_cache.invalidate_prefix(self.source_bucket, self.source_prefix)
+            listing_cache.invalidate_prefix(self.destination_bucket, self.destination_prefix)
+
             file_count = len(self.selected_objects)
             file_word = "file" if file_count == 1 else "files"
             message = f"{operation_name.capitalize()}d {file_count} {file_word} to s3://{self.destination_bucket}/{self.destination_prefix}"
-            self.app.call_later(lambda: self._on_success(message))
+            dispatch_to_ui(target_app, lambda: self._on_success(message))
 
         except Exception as e:
-            # Error
-            self.app.call_later(lambda error=e: self._on_error(error))
+            dispatch_to_ui(target_app, lambda error=e: self._on_error(error))
 
     def _on_success(self, message: str) -> None:
         """Handle successful operation."""

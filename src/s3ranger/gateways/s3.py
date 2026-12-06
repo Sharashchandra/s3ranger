@@ -1,13 +1,50 @@
-import os
-import subprocess
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
+import logging
+import os
+import threading
 from urllib.parse import urlparse
 
 import boto3
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
 from botocore.session import get_session
 
+from s3ranger.gateways.cache import listing_cache
+from s3ranger.ui.constants import MAX_TRANSFER_WORKERS
+
+logger = logging.getLogger(__name__)
+
 PREVIEW_LIMIT = 10_000_000  # Strictly less than 10 MB.
+S3_DELETE_BATCH_SIZE = 1000
+
+S3Location = namedtuple("s3_location", ["bucket", "file_key"])
+
+CLIENT_CONFIG = Config(
+    max_pool_connections=32,
+    tcp_keepalive=True,
+    retries={"mode": "adaptive", "max_attempts": 5},
+)
+
+TRANSFER_CONFIG = TransferConfig(
+    multipart_threshold=8 * 1024 * 1024,
+    multipart_chunksize=8 * 1024 * 1024,
+    max_concurrency=16,
+    use_threads=True,
+)
+
+
+def _run_parallel(items: list, worker, max_workers: int = MAX_TRANSFER_WORKERS) -> list:
+    """Execute worker across items concurrently in a scoped ThreadPoolExecutor."""
+    if not items:
+        return []
+    if len(items) == 1:
+        return [worker(items[0])]
+    worker_count = min(max_workers, len(items))
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(worker, item) for item in items]
+        return [future.result() for future in futures]
 
 
 class S3:
@@ -19,49 +56,117 @@ class S3:
     _aws_secret_access_key = None
     _aws_session_token = None
 
+    # Thread-safe cached boto3 client keyed on active config + ambient env + Session class
+    _client_lock = threading.Lock()
+    _cached_client = None
+    _cached_client_key = None
+
+    @classmethod
+    def reset_client(cls) -> None:
+        """Close and clear any cached S3 client and invalidate listing cache."""
+        with cls._client_lock:
+            client = cls._cached_client
+            cls._cached_client = None
+            cls._cached_client_key = None
+        if client is not None:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+        listing_cache.clear()
+
+    @classmethod
+    def _build_client_cache_key(cls) -> tuple:
+        return (
+            cls._endpoint_url,
+            cls._region_name,
+            cls._profile_name,
+            cls._aws_access_key_id,
+            cls._aws_secret_access_key,
+            cls._aws_session_token,
+            os.environ.get("AWS_ACCESS_KEY_ID"),
+            os.environ.get("AWS_SECRET_ACCESS_KEY"),
+            os.environ.get("AWS_SESSION_TOKEN"),
+            os.environ.get("AWS_PROFILE"),
+            os.environ.get("AWS_DEFAULT_PROFILE"),
+            os.environ.get("AWS_DEFAULT_REGION"),
+            boto3.Session,
+        )
+
+    @classmethod
+    def _create_client(cls):
+        client_kwargs = {"service_name": "s3", "config": CLIENT_CONFIG}
+        if cls._endpoint_url:
+            client_kwargs["endpoint_url"] = cls._endpoint_url
+        if cls._region_name:
+            client_kwargs["region_name"] = cls._region_name
+
+        # Create session with credentials following boto3 precedence order:
+        # 1. Explicit credentials (highest priority)
+        # 2. Profile name
+        # 3. Environment variables (handled automatically by boto3)
+        # 4. Shared credential files (handled automatically by boto3)
+        session_kwargs = {}
+
+        if cls._aws_access_key_id and cls._aws_secret_access_key:
+            # Explicit keys must not inherit a profile from the environment.
+            botocore_session = get_session()
+            botocore_session.get_component("config_store").set_config_variable("profile", None)
+            session_kwargs["botocore_session"] = botocore_session
+            session_kwargs["aws_access_key_id"] = cls._aws_access_key_id
+            session_kwargs["aws_secret_access_key"] = cls._aws_secret_access_key
+            if cls._aws_session_token:
+                session_kwargs["aws_session_token"] = cls._aws_session_token
+        elif cls._profile_name:
+            session_kwargs["profile_name"] = cls._profile_name
+
+        if cls._region_name:
+            session_kwargs["region_name"] = cls._region_name
+
+        session = boto3.Session(**session_kwargs)
+        return session.client(**client_kwargs)
+
+    @classmethod
+    def _get_or_create_client(cls):
+        key = cls._build_client_cache_key()
+        with cls._client_lock:
+            if cls._cached_client is not None and cls._cached_client_key == key:
+                return cls._cached_client
+            old_client = cls._cached_client
+            client = cls._create_client()
+            cls._cached_client = client
+            cls._cached_client_key = key
+        if old_client is not None:
+            close = getattr(old_client, "close", None)
+            if callable(close):
+                close()
+        return client
+
     @classmethod
     def set_endpoint_url(cls, endpoint_url: str | None = None) -> None:
-        """Set the S3 endpoint URL for all S3 operations.
-
-        Args:
-            endpoint_url: The S3 endpoint URL. Set to None to use default AWS S3.
-        """
+        """Set the S3 endpoint URL for all S3 operations."""
         cls._endpoint_url = endpoint_url
+        cls.reset_client()
 
     @classmethod
     def set_region_name(cls, region_name: str | None = None) -> None:
-        """Set the AWS region name for all S3 operations.
-
-        Args:
-            region_name: The AWS region name. Set to None to use default.
-        """
+        """Set the AWS region name for all S3 operations."""
         cls._region_name = region_name
+        cls.reset_client()
 
     @classmethod
     def set_profile_name(cls, profile_name: str | None = None) -> None:
-        """Set the AWS profile name for all S3 operations.
-
-        Args:
-            profile_name: The AWS profile name. Set to None to use default.
-        """
+        """Set the AWS profile name for all S3 operations."""
         cls._profile_name = profile_name
+        cls.reset_client()
 
     @classmethod
     def get_profile_name(cls) -> str | None:
-        """Get the current AWS profile name.
-
-        Returns:
-            The AWS profile name or None if using default.
-        """
+        """Get the current AWS profile name."""
         return cls._profile_name
 
     @classmethod
     def get_endpoint_url(cls) -> str | None:
-        """Get the current S3 endpoint URL.
-
-        Returns:
-            The S3 endpoint URL or None if using default AWS S3.
-        """
+        """Get the current S3 endpoint URL."""
         return cls._endpoint_url
 
     @classmethod
@@ -71,126 +176,29 @@ class S3:
         aws_secret_access_key: str | None = None,
         aws_session_token: str | None = None,
     ) -> None:
-        """Set the AWS credentials for all S3 operations.
-
-        Args:
-            aws_access_key_id: The AWS access key ID.
-            aws_secret_access_key: The AWS secret access key.
-            aws_session_token: The AWS session token (optional, for temporary credentials).
-        """
+        """Set the AWS credentials for all S3 operations."""
         cls._aws_access_key_id = aws_access_key_id
         cls._aws_secret_access_key = aws_secret_access_key
         cls._aws_session_token = aws_session_token
+        cls.reset_client()
 
     @classmethod
     def is_using_cli_credentials(cls) -> bool:
-        """Check if CLI credentials are being used instead of a profile.
-
-        Returns:
-            True if using explicit CLI credentials, False otherwise.
-        """
+        """Check if CLI credentials are being used instead of a profile."""
         return bool(cls._aws_access_key_id and cls._aws_secret_access_key)
-
-    @classmethod
-    def _run_aws_cli_command(cls, command_args: list[str]) -> str:
-        """Run an AWS CLI command with proper error handling.
-
-        Args:
-            command_args: List of command arguments (without 'aws' prefix)
-
-        Returns:
-            The command output as a string
-
-        Raises:
-            RuntimeError: If the command fails with non-zero exit code
-        """
-        # Build the environment variables
-        env = os.environ.copy()
-
-        # Set credentials in environment if provided and not using profile
-        if cls._aws_access_key_id and not cls._profile_name:
-            env["AWS_ACCESS_KEY_ID"] = cls._aws_access_key_id
-        if cls._aws_secret_access_key and not cls._profile_name:
-            env["AWS_SECRET_ACCESS_KEY"] = cls._aws_secret_access_key
-        if cls._aws_session_token and not cls._profile_name:
-            env["AWS_SESSION_TOKEN"] = cls._aws_session_token
-
-        # Build the full command
-        command = ["aws", *command_args]
-
-        # Add endpoint URL if specified
-        if cls._endpoint_url:
-            command.extend(["--endpoint-url", cls._endpoint_url])
-
-        # Add region if specified
-        if cls._region_name:
-            command.extend(["--region", cls._region_name])
-
-        # Add profile if specified
-        if cls._profile_name:
-            command.extend(["--profile", cls._profile_name])
-
-        try:
-            result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
-            return result.stdout
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(e.stderr)
 
     @staticmethod
     def resolve_s3_location(s3_path):
-        """Resolve S3 path to bucket and file_key.
-        Args:
-            s3_path (str): S3 file location (e.g., s3://<bucket_name>/<file_key>)
-        Returns:
-            namedtuple: Named tuple with bucket and file_key attributes.
-        """
-        s3_loc_obj = namedtuple("s3_location", ["bucket", "file_key"])
+        """Resolve S3 path to bucket and file_key."""
         s3_res = urlparse(s3_path)
-        s3_loc = s3_loc_obj(s3_res.netloc, s3_path.partition("://")[2].partition("/")[2])
-
-        return s3_loc
+        return S3Location(s3_res.netloc, s3_path.partition("://")[2].partition("/")[2])
 
     @staticmethod
     def get_client(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
             if not kwargs.get("client"):
-                # Create a new S3 client if not provided
-                client_kwargs = {"service_name": "s3"}
-                if S3._endpoint_url:
-                    client_kwargs["endpoint_url"] = S3._endpoint_url
-                if S3._region_name:
-                    client_kwargs["region_name"] = S3._region_name
-
-                # Create session with credentials following boto3 precedence order:
-                # 1. Explicit credentials (highest priority)
-                # 2. Profile name
-                # 3. Environment variables (handled automatically by boto3)
-                # 4. Shared credential files (handled automatically by boto3)
-
-                session_kwargs = {}
-
-                # Check if explicit credentials are provided (highest priority)
-                if S3._aws_access_key_id and S3._aws_secret_access_key:
-                    # Explicit keys must not inherit a profile from the environment.
-                    botocore_session = get_session()
-                    botocore_session.get_component("config_store").set_config_variable("profile", None)
-                    session_kwargs["botocore_session"] = botocore_session
-                    session_kwargs["aws_access_key_id"] = S3._aws_access_key_id
-                    session_kwargs["aws_secret_access_key"] = S3._aws_secret_access_key
-                    if S3._aws_session_token:
-                        session_kwargs["aws_session_token"] = S3._aws_session_token
-                # Otherwise, use profile if specified
-                elif S3._profile_name:
-                    session_kwargs["profile_name"] = S3._profile_name
-
-                # If region is specified, add it to session (this can also be set via environment/config)
-                if S3._region_name:
-                    session_kwargs["region_name"] = S3._region_name
-
-                session = boto3.Session(**session_kwargs)
-                kwargs["client"] = session.client(**client_kwargs)
-
+                kwargs["client"] = S3._get_or_create_client()
             return func(*args, **kwargs)
 
         return wrapper
@@ -224,22 +232,9 @@ class S3:
         max_buckets: int | None = None,
         continuation_token: str | None = None,
     ) -> dict:
-        """List S3 buckets with optional pagination and prefix filtering.
+        """List S3 buckets with optional pagination and prefix filtering."""
+        logger.debug("Listing S3 buckets with prefix '%s', max_buckets=%s", prefix or "", max_buckets)
 
-        Args:
-            client: The boto3 S3 client (injected by decorator).
-            prefix: Optional prefix to filter bucket names.
-            max_buckets: Maximum number of buckets to return per page.
-            continuation_token: Token for fetching the next page of results.
-
-        Returns:
-            dict with keys:
-                - buckets: List of bucket dictionaries
-                - continuation_token: Token for next page (None if no more pages)
-        """
-        print(f"Listing S3 buckets with prefix '{prefix or ''}', max_buckets={max_buckets}")
-
-        # Build request parameters
         request_params = {}
         if prefix:
             request_params["Prefix"] = prefix
@@ -268,7 +263,7 @@ class S3:
         paginator = client.get_paginator("list_objects_v2")
         response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=prefix or "")
 
-        print(f"Listing objects in bucket '{bucket_name}' with prefix '{prefix}'")
+        logger.debug("Listing objects in bucket '%s' with prefix '%s'", bucket_name, prefix)
         objects = []
         for response in response_iterator:
             if "Contents" in response:
@@ -284,7 +279,7 @@ class S3:
         paginator = client.get_paginator("list_objects_v2")
         response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=prefix or "", Delimiter="/")
 
-        print(f"Listing objects in bucket '{bucket_name}' for prefix '{prefix}'")
+        logger.debug("Listing objects in bucket '%s' for prefix '%s'", bucket_name, prefix)
         objects = {}
         for response in response_iterator:
             if "Contents" in response:
@@ -305,24 +300,14 @@ class S3:
         max_keys: int | None = None,
         continuation_token: str | None = None,
     ) -> dict:
-        """List objects in a bucket for a specific prefix with pagination support.
+        """List objects in a bucket for a specific prefix with pagination support."""
+        logger.debug(
+            "Listing objects in bucket '%s' for prefix '%s', max_keys=%s",
+            bucket_name,
+            prefix,
+            max_keys,
+        )
 
-        Args:
-            client: The boto3 S3 client (injected by decorator).
-            bucket_name: The name of the S3 bucket.
-            prefix: Optional prefix to filter objects.
-            max_keys: Maximum number of keys (files + folders) to return per page.
-            continuation_token: Token for fetching the next page of results.
-
-        Returns:
-            dict with keys:
-                - files: List of file objects
-                - folders: List of folder prefixes
-                - continuation_token: Token for next page (None if no more pages)
-        """
-        print(f"Listing objects in bucket '{bucket_name}' for prefix '{prefix}', max_keys={max_keys}")
-
-        # Build request parameters
         request_params = {
             "Bucket": bucket_name,
             "Prefix": prefix or "",
@@ -335,13 +320,11 @@ class S3:
 
         response = client.list_objects_v2(**request_params)
 
-        result = {
+        return {
             "files": response.get("Contents", []),
             "folders": response.get("CommonPrefixes", []),
             "continuation_token": response.get("NextContinuationToken"),
         }
-
-        return result
 
     # -------------------------Upload------------------------- #
 
@@ -361,30 +344,58 @@ class S3:
         else:
             key = prefix
 
-        print(f"Uploading file '{local_file_path}' to bucket '{bucket_name}' with key '{key}'")
-        client.upload_file(local_file_path, bucket_name, key)
+        logger.debug("Uploading file '%s' to bucket '%s' with key '%s'", local_file_path, bucket_name, key)
+        client.upload_file(local_file_path, bucket_name, key, Config=TRANSFER_CONFIG)
 
+    @staticmethod
+    def _upload_directory_parallel(
+        client: boto3.client,
+        *,
+        local_dir_path: str,
+        bucket_name: str,
+        base_prefix: str,
+    ) -> None:
+        if not os.path.isdir(local_dir_path):
+            raise ValueError(f"Local path '{local_dir_path}' is not a directory")
+
+        uploads: list[tuple[str, str]] = []
+        for root, _, files in os.walk(local_dir_path):
+            for file in files:
+                local_file_path = os.path.join(root, file)
+                relative_path = os.path.relpath(local_file_path, local_dir_path)
+                key = f"{base_prefix}{relative_path.replace(os.sep, '/')}"
+                uploads.append((local_file_path, key))
+
+        def upload_one(item: tuple[str, str]) -> None:
+            local_file_path, key = item
+            logger.debug("Uploading file '%s' to bucket '%s' with key '%s'", local_file_path, bucket_name, key)
+            client.upload_file(local_file_path, bucket_name, key, Config=TRANSFER_CONFIG)
+
+        _run_parallel(uploads, upload_one)
+
+    @get_client
     @resolve_s3_uri
     @staticmethod
-    def upload_directory(*, local_dir_path: str, bucket_name: str, prefix: str | None = None) -> None:
-        """Upload a directory to S3."""
+    def upload_directory(
+        client: boto3.client,
+        *,
+        local_dir_path: str,
+        bucket_name: str,
+        prefix: str | None = None,
+    ) -> None:
+        """Upload a directory to S3 (preserving the root folder name under prefix)."""
         local_dir_path = local_dir_path.rstrip("/")
         if not os.path.isdir(local_dir_path):
             raise ValueError(f"Local path '{local_dir_path}' is not a directory")
-        print(f"Uploading folder: {local_dir_path} to s3://{bucket_name}/{prefix}")
         folder_name = os.path.basename(local_dir_path)
-
-        # Build AWS CLI command arguments
-        command_args = [
-            "s3",
-            "cp",
-            local_dir_path,
-            f"s3://{bucket_name}/{prefix or ''}{folder_name}",
-            "--recursive",
-        ]
-
-        # Run the command with error handling
-        S3._run_aws_cli_command(command_args)
+        base_prefix = f"{prefix or ''}{folder_name}/"
+        logger.debug("Uploading folder: %s to s3://%s/%s", local_dir_path, bucket_name, base_prefix)
+        S3._upload_directory_parallel(
+            client,
+            local_dir_path=local_dir_path,
+            bucket_name=bucket_name,
+            base_prefix=base_prefix,
+        )
 
     @get_client
     @resolve_s3_uri
@@ -396,20 +407,16 @@ class S3:
         bucket_name: str,
         prefix: str | None = None,
     ) -> None:
-        """Upload a directory to S3."""
-        if not os.path.isdir(local_dir_path):
-            raise ValueError(f"Local path '{local_dir_path}' is not a directory")
-
-        for root, _, files in os.walk(local_dir_path):
-            for file in files:
-                local_file_path = os.path.join(root, file)
-                relative_path = os.path.relpath(local_file_path, local_dir_path)
-                key = f"{prefix or ''}{relative_path.replace(os.sep, '/')}"
-
-                print(f"Uploading file '{local_file_path}' to bucket '{bucket_name}' with key '{key}'")
-                client.upload_file(local_file_path, bucket_name, key)
+        """Upload directory contents directly under prefix using parallel boto3 transfers."""
+        S3._upload_directory_parallel(
+            client,
+            local_dir_path=local_dir_path,
+            bucket_name=bucket_name,
+            base_prefix=prefix or "",
+        )
 
     # -------------------------Download------------------------- #
+
     @get_client
     @staticmethod
     def read_preview(client: boto3.client, *, bucket_name: str, key: str) -> bytes:
@@ -438,57 +445,77 @@ class S3:
     ) -> None:
         """Download a file from S3."""
         if local_dir_path.endswith("/"):
-            # local_dir_path is a directory, extract filename from S3 prefix
             local_file_path = os.path.join(local_dir_path, os.path.basename(prefix))
             directory_path = local_dir_path
         else:
-            # local_dir_path contains filename
             local_file_path = local_dir_path
             directory_path = os.path.dirname(local_dir_path)
 
         if directory_path and not os.path.exists(directory_path):
-            os.makedirs(directory_path)
+            os.makedirs(directory_path, exist_ok=True)
 
-        print(f"Downloading file from s3://{bucket_name}/{prefix} to {local_file_path}")
-        client.download_file(bucket_name, prefix, local_file_path)
+        logger.debug("Downloading file from s3://%s/%s to %s", bucket_name, prefix, local_file_path)
+        client.download_file(bucket_name, prefix, local_file_path, Config=TRANSFER_CONFIG)
 
-    @resolve_s3_uri
     @staticmethod
-    def download_directory(*, bucket_name: str, prefix: str | None = None, local_dir_path: str | None = None) -> None:
-        """Download a directory from S3."""
-        if not local_dir_path:
-            local_dir_path = os.getcwd()
+    def _download_directory_parallel(
+        client: boto3.client,
+        *,
+        bucket_name: str,
+        prefix: str | None,
+        local_dir_path: str,
+    ) -> None:
+        paginator = client.get_paginator("list_objects_v2")
+        effective_prefix = prefix or ""
+        response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=effective_prefix)
 
-        # Extract the directory name from the prefix
-        if prefix:
-            # Remove trailing slashes and get the last part of the path
-            s3_dir_name = prefix.rstrip("/").split("/")[-1]
-        else:
-            s3_dir_name = "root"
-
-        # Create the target directory path
+        s3_dir_name = effective_prefix.rstrip("/").split("/")[-1] if effective_prefix else "root"
         target_dir = os.path.join(local_dir_path, s3_dir_name)
-
-        # Ensure the target directory exists
         os.makedirs(target_dir, exist_ok=True)
 
-        # Ensure target_dir is treated as a directory for directory downloads
-        if not target_dir.endswith("/"):
-            target_dir += "/"
+        logger.debug("Downloading directory from s3://%s/%s to %s", bucket_name, prefix, target_dir)
 
-        print(f"Downloading directory from s3://{bucket_name}/{prefix} to {target_dir}")
+        downloads: list[tuple[str, str]] = []
+        parent_dirs: set[str] = set()
+        for response in response_iterator:
+            for obj in response.get("Contents", ()):
+                file_key = obj["Key"]
+                if file_key.endswith("/"):
+                    continue
+                if effective_prefix and file_key.startswith(effective_prefix):
+                    relative_path = file_key[len(effective_prefix) :].lstrip("/")
+                else:
+                    relative_path = file_key.lstrip("/")
+                local_file_path = os.path.join(target_dir, relative_path)
+                parent_dirs.add(os.path.dirname(local_file_path))
+                downloads.append((file_key, local_file_path))
 
-        # Build AWS CLI command arguments
-        command_args = [
-            "s3",
-            "cp",
-            f"s3://{bucket_name}/{prefix or ''}",
-            target_dir,
-            "--recursive",
-        ]
+        for parent in parent_dirs:
+            os.makedirs(parent, exist_ok=True)
 
-        # Run the command with error handling
-        S3._run_aws_cli_command(command_args)
+        def download_one(item: tuple[str, str]) -> None:
+            file_key, local_file_path = item
+            client.download_file(bucket_name, file_key, local_file_path, Config=TRANSFER_CONFIG)
+
+        _run_parallel(downloads, download_one)
+
+    @get_client
+    @resolve_s3_uri
+    @staticmethod
+    def download_directory(
+        client: boto3.client,
+        *,
+        bucket_name: str,
+        prefix: str | None = None,
+        local_dir_path: str | None = None,
+    ) -> None:
+        """Download a directory from S3 using parallel boto3 transfers."""
+        S3._download_directory_parallel(
+            client,
+            bucket_name=bucket_name,
+            prefix=prefix,
+            local_dir_path=local_dir_path or os.getcwd(),
+        )
 
     @get_client
     @resolve_s3_uri
@@ -500,35 +527,16 @@ class S3:
         prefix: str | None = None,
         local_dir_path: str = ".",
     ) -> None:
-        """Download a directory from S3."""
-        paginator = client.get_paginator("list_objects_v2")
-        response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=prefix or "")
-
-        # Extract the directory name from the prefix
-        if prefix:
-            # Remove trailing slashes and get the last part of the path
-            s3_dir_name = prefix.rstrip("/").split("/")[-1]
-        else:
-            s3_dir_name = "root"
-
-        # Create the target directory path
-        target_dir = os.path.join(local_dir_path, s3_dir_name)
-
-        # Ensure the target directory exists
-        os.makedirs(target_dir, exist_ok=True)
-
-        print(f"Downloading directory from s3://{bucket_name}/{prefix} to {target_dir}")
-        for response in response_iterator:
-            if "Contents" in response:
-                for obj in response["Contents"]:
-                    file_key = obj["Key"]
-                    # Calculate relative path from the prefix
-                    relative_path = os.path.relpath(file_key, prefix or "")
-                    local_file_path = os.path.join(target_dir, relative_path)
-                    os.makedirs(os.path.dirname(local_file_path), exist_ok=True)
-                    client.download_file(bucket_name, file_key, local_file_path)
+        """Download a directory from S3 using parallel boto3 transfers."""
+        S3._download_directory_parallel(
+            client,
+            bucket_name=bucket_name,
+            prefix=prefix,
+            local_dir_path=local_dir_path,
+        )
 
     # -------------------------Delete------------------------- #
+
     @get_client
     @resolve_s3_uri
     @staticmethod
@@ -539,20 +547,70 @@ class S3:
         prefix: str,
     ) -> None:
         """Delete a file from S3."""
-        print(f"Deleting file s3://{bucket_name}/{prefix}")
+        logger.debug("Deleting file s3://%s/%s", bucket_name, prefix)
         client.delete_object(Bucket=bucket_name, Key=prefix)
 
+    @get_client
+    @staticmethod
+    def delete_files(
+        client: boto3.client,
+        *,
+        bucket_name: str,
+        keys: list[str],
+    ) -> list[dict]:
+        """Batch-delete up to 1,000 keys per S3 request concurrently.
+
+        Returns:
+            List of error dictionaries reported by S3 (empty on full success).
+        """
+        chunks = [
+            [{"Key": key} for key in keys[i : i + S3_DELETE_BATCH_SIZE]]
+            for i in range(0, len(keys), S3_DELETE_BATCH_SIZE)
+        ]
+
+        def delete_chunk(objects: list[dict]) -> list[dict]:
+            response = client.delete_objects(Bucket=bucket_name, Delete={"Objects": objects})
+            if isinstance(response, dict):
+                return response.get("Errors", [])
+            return []
+
+        results = _run_parallel(chunks, delete_chunk)
+        errors: list[dict] = []
+        for batch_errors in results:
+            errors.extend(batch_errors)
+        return errors
+
+    @staticmethod
+    def _delete_directory_parallel(
+        client: boto3.client,
+        *,
+        bucket_name: str,
+        prefix: str | None = None,
+    ) -> None:
+        paginator = client.get_paginator("list_objects_v2")
+        response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=prefix or "")
+
+        logger.debug("Deleting directory s3://%s/%s", bucket_name, prefix)
+        keys: list[str] = []
+        for response in response_iterator:
+            for obj in response.get("Contents", ()):
+                keys.append(obj["Key"])
+
+        errors = S3.delete_files(client=client, bucket_name=bucket_name, keys=keys)
+        if errors:
+            raise RuntimeError(f"Failed to delete {len(errors)} objects: {errors[0]}")
+
+    @get_client
     @resolve_s3_uri
     @staticmethod
-    def delete_directory(*, bucket_name: str, prefix: str | None = None) -> None:
-        """Delete a directory from S3."""
-        print(f"Deleting directory s3://{bucket_name}/{prefix}")
-
-        # Build AWS CLI command arguments
-        command_args = ["s3", "rm", f"s3://{bucket_name}/{prefix or ''}", "--recursive"]
-
-        # Run the command with error handling
-        S3._run_aws_cli_command(command_args)
+    def delete_directory(
+        client: boto3.client,
+        *,
+        bucket_name: str,
+        prefix: str | None = None,
+    ) -> None:
+        """Delete a directory from S3 using parallel batch delete_objects."""
+        S3._delete_directory_parallel(client, bucket_name=bucket_name, prefix=prefix)
 
     @get_client
     @resolve_s3_uri
@@ -563,15 +621,8 @@ class S3:
         bucket_name: str,
         prefix: str | None = None,
     ) -> None:
-        """Delete a directory from S3."""
-        paginator = client.get_paginator("list_objects_v2")
-        response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=prefix or "")
-
-        print(f"Deleting directory s3://{bucket_name}/{prefix}")
-        for response in response_iterator:
-            if "Contents" in response:
-                objects_to_delete = [{"Key": obj["Key"]} for obj in response["Contents"]]
-                client.delete_objects(Bucket=bucket_name, Delete={"Objects": objects_to_delete})
+        """Delete a directory from S3 using parallel batch delete_objects."""
+        S3._delete_directory_parallel(client, bucket_name=bucket_name, prefix=prefix)
 
     # -------------------------Move------------------------- #
 
@@ -586,8 +637,12 @@ class S3:
         destination_s3_key: str,
     ):
         """Move a file from one S3 location to another."""
-        print(
-            f"Moving file from s3://{source_s3_bucket}/{source_s3_key} to s3://{destination_s3_bucket}/{destination_s3_key}"
+        logger.debug(
+            "Moving file from s3://%s/%s to s3://%s/%s",
+            source_s3_bucket,
+            source_s3_key,
+            destination_s3_bucket,
+            destination_s3_key,
         )
         client.copy_object(
             Bucket=destination_s3_bucket,
@@ -595,6 +650,38 @@ class S3:
             Key=destination_s3_key,
         )
         client.delete_object(Bucket=source_s3_bucket, Key=source_s3_key)
+
+    @staticmethod
+    def _copy_directory_parallel(
+        client: boto3.client,
+        *,
+        source_s3_bucket: str,
+        source_s3_prefix: str,
+        destination_s3_bucket: str,
+        destination_s3_prefix: str,
+    ) -> list[str]:
+        paginator = client.get_paginator("list_objects_v2")
+        response_iterator = paginator.paginate(Bucket=source_s3_bucket, Prefix=source_s3_prefix)
+
+        pairs: list[tuple[str, str]] = []
+        for response in response_iterator:
+            for obj in response.get("Contents", ()):
+                src_key = obj["Key"]
+                rel = src_key[len(source_s3_prefix) :] if src_key.startswith(source_s3_prefix) else src_key
+                dst_key = f"{destination_s3_prefix}{rel}"
+                pairs.append((src_key, dst_key))
+
+        def copy_one(pair: tuple[str, str]) -> str:
+            src_key, dst_key = pair
+            client.copy(
+                {"Bucket": source_s3_bucket, "Key": src_key},
+                destination_s3_bucket,
+                dst_key,
+                Config=TRANSFER_CONFIG,
+            )
+            return src_key
+
+        return _run_parallel(pairs, copy_one)
 
     @get_client
     @staticmethod
@@ -606,22 +693,24 @@ class S3:
         destination_s3_bucket: str,
         destination_s3_prefix: str,
     ):
-        """Move a directory from one S3 location to another."""
-        print(
-            f"Moving directory from s3://{source_s3_bucket}/{source_s3_prefix} to s3://{destination_s3_bucket}/{destination_s3_prefix}"
+        """Move a directory from one S3 location to another (copy all, then batch-delete)."""
+        logger.debug(
+            "Moving directory from s3://%s/%s to s3://%s/%s",
+            source_s3_bucket,
+            source_s3_prefix,
+            destination_s3_bucket,
+            destination_s3_prefix,
         )
-
-        # Build AWS CLI command arguments
-        command_args = [
-            "s3",
-            "mv",
-            f"s3://{source_s3_bucket}/{source_s3_prefix}",
-            f"s3://{destination_s3_bucket}/{destination_s3_prefix}",
-            "--recursive",
-        ]
-
-        # Run the command with error handling
-        S3._run_aws_cli_command(command_args)
+        copied_keys = S3._copy_directory_parallel(
+            client,
+            source_s3_bucket=source_s3_bucket,
+            source_s3_prefix=source_s3_prefix,
+            destination_s3_bucket=destination_s3_bucket,
+            destination_s3_prefix=destination_s3_prefix,
+        )
+        errors = S3.delete_files(client=client, bucket_name=source_s3_bucket, keys=copied_keys)
+        if errors:
+            raise RuntimeError(f"Failed to delete {len(errors)} source objects after move: {errors[0]}")
 
     # -------------------------Copy------------------------- #
 
@@ -636,8 +725,12 @@ class S3:
         destination_s3_key: str,
     ):
         """Copy a file from one S3 location to another."""
-        print(
-            f"Copying file from s3://{source_s3_bucket}/{source_s3_key} to s3://{destination_s3_bucket}/{destination_s3_key}"
+        logger.debug(
+            "Copying file from s3://%s/%s to s3://%s/%s",
+            source_s3_bucket,
+            source_s3_key,
+            destination_s3_bucket,
+            destination_s3_key,
         )
         client.copy_object(
             Bucket=destination_s3_bucket,
@@ -655,19 +748,18 @@ class S3:
         destination_s3_bucket: str,
         destination_s3_prefix: str,
     ):
-        """Copy a directory from one S3 location to another."""
-        print(
-            f"Copying directory from s3://{source_s3_bucket}/{source_s3_prefix} to s3://{destination_s3_bucket}/{destination_s3_prefix}"
+        """Copy a directory from one S3 location to another using parallel transfers."""
+        logger.debug(
+            "Copying directory from s3://%s/%s to s3://%s/%s",
+            source_s3_bucket,
+            source_s3_prefix,
+            destination_s3_bucket,
+            destination_s3_prefix,
         )
-
-        # Build AWS CLI command arguments
-        command_args = [
-            "s3",
-            "cp",
-            f"s3://{source_s3_bucket}/{source_s3_prefix}",
-            f"s3://{destination_s3_bucket}/{destination_s3_prefix}",
-            "--recursive",
-        ]
-
-        # Run the command with error handling
-        S3._run_aws_cli_command(command_args)
+        S3._copy_directory_parallel(
+            client,
+            source_s3_bucket=source_s3_bucket,
+            source_s3_prefix=source_s3_prefix,
+            destination_s3_bucket=destination_s3_bucket,
+            destination_s3_prefix=destination_s3_prefix,
+        )

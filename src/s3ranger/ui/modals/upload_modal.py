@@ -13,6 +13,7 @@ from textual.widgets import Button, Input, Label, Static
 from textual_fspicker import FileOpen, SelectDirectory
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
 
 FILE_PICKER_DEFAULT_PATH = "~/"
@@ -190,11 +191,13 @@ class UploadModal(ModalScreen[bool]):
         self.is_uploading = True
 
         # Use threading to upload asynchronously
-        thread = threading.Thread(target=self._upload_async, args=(source,), daemon=True)
+        app = self.app
+        thread = threading.Thread(target=self._upload_async, args=(source, app), daemon=True)
         thread.start()
 
-    def _upload_async(self, source: str) -> None:
+    def _upload_async(self, source: str, app=None) -> None:
         """Asynchronously perform the upload operation."""
+        target_app = app or self.app
         try:
             source_path = Path(source)
 
@@ -206,13 +209,13 @@ class UploadModal(ModalScreen[bool]):
                 S3.upload_file(local_file_path=source, s3_uri=self.s3_path)
                 message = f"File uploaded from {source}"
 
-            # Update state on the main thread using call_later
-            self.app.call_later(lambda: self._on_upload_success(message))
+            # Update state on the main thread
+            dispatch_to_ui(target_app, lambda: self._on_upload_success(message))
 
         except Exception as e:
             # Handle upload errors gracefully - capture exception in closure
             error = e
-            self.app.call_later(lambda: self._on_upload_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_upload_error(error))
 
     def _on_upload_success(self, message: str) -> None:
         """Handle successful upload completion."""

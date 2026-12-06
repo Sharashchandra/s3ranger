@@ -1,5 +1,7 @@
 """Multi-file delete modal for S3Ranger."""
 
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import threading
 
 from textual.app import ComposeResult
@@ -9,7 +11,11 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.ui.constants import MAX_TRANSFER_WORKERS
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
+
+logger = logging.getLogger(__name__)
 
 
 class MultiDeleteModal(ModalScreen[bool]):
@@ -149,45 +155,99 @@ class MultiDeleteModal(ModalScreen[bool]):
         self.is_deleting = True
 
         # Use threading to delete asynchronously
-        thread = threading.Thread(target=self._delete_async, daemon=True)
+        app = self.app
+        thread = threading.Thread(target=self._delete_async, args=(app,), daemon=True)
         thread.start()
 
-    def _delete_async(self) -> None:
-        """Asynchronously perform the delete operation for multiple files."""
+    def _delete_async(self, app=None) -> None:
+        """Asynchronously delete multiple items in parallel, batching same-bucket files."""
+        target_app = app or self.app
         total = len(self.s3_paths)
+        lock = threading.Lock()
+        completed = 0
         successful = 0
         failed = 0
 
-        for i, (s3_path, obj) in enumerate(zip(self.s3_paths, self.selected_objects)):
-            try:
-                # Update progress
-                file_name = obj.get("key", "Unknown")
-                progress_text = f"Deleting {i + 1}/{total}: {file_name}"
-                self.app.call_later(lambda t=progress_text: self._update_progress(t))
+        def report_progress(count_delta: int, ok_delta: int, fail_delta: int, label: str) -> None:
+            nonlocal completed, successful, failed
+            with lock:
+                completed += count_delta
+                successful += ok_delta
+                failed += fail_delta
+                progress_text = f"Deleting {completed}/{total}: {label}"
+            dispatch_to_ui(target_app, lambda t=progress_text: self._update_progress(t))
 
-                # Perform the delete
-                is_folder = obj.get("is_folder", False)
-                if is_folder:
-                    S3.delete_directory(s3_uri=s3_path)
-                else:
-                    S3.delete_file(s3_uri=s3_path)
+        bucket_files: dict[str, list[tuple[str, str, str]]] = {}
+        folder_items: list[tuple[str, str]] = []
+        for s3_path, obj in zip(self.s3_paths, self.selected_objects):
+            file_name = obj.get("key", "Unknown")
+            if obj.get("is_folder", False):
+                folder_items.append((s3_path, file_name))
+            else:
+                bucket, key = S3.resolve_s3_location(s3_path)
+                bucket_files.setdefault(bucket, []).append((s3_path, key, file_name))
 
-                successful += 1
+        tasks = []
+        for s3_path, file_name in folder_items:
+            def delete_folder(path: str = s3_path, name: str = file_name) -> None:
+                try:
+                    S3.delete_directory(s3_uri=path)
+                    report_progress(1, 1, 0, name)
+                except Exception as e:
+                    logger.debug("Failed to delete %s: %s", path, e)
+                    report_progress(1, 0, 1, name)
 
-            except Exception as e:
-                failed += 1
-                print(f"Failed to delete {s3_path}: {e}")
+            tasks.append(delete_folder)
+
+        for bucket, entries in bucket_files.items():
+            if len(entries) == 1:
+                s3_path, _, file_name = entries[0]
+
+                def delete_single(path: str = s3_path, name: str = file_name) -> None:
+                    try:
+                        S3.delete_file(s3_uri=path)
+                        report_progress(1, 1, 0, name)
+                    except Exception as e:
+                        logger.debug("Failed to delete %s: %s", path, e)
+                        report_progress(1, 0, 1, name)
+
+                tasks.append(delete_single)
+            else:
+                keys = [entry[1] for entry in entries]
+                label = entries[-1][2]
+
+                def delete_batch(
+                    bkt: str = bucket,
+                    key_list: list[str] = keys,
+                    last_name: str = label,
+                ) -> None:
+                    try:
+                        errors = S3.delete_files(bucket_name=bkt, keys=key_list)
+                        err_count = len(errors)
+                        ok_count = len(key_list) - err_count
+                        report_progress(len(key_list), ok_count, err_count, last_name)
+                    except Exception as e:
+                        logger.debug("Failed batch delete in %s: %s", bkt, e)
+                        report_progress(len(key_list), 0, len(key_list), last_name)
+
+                tasks.append(delete_batch)
+
+        worker_count = min(MAX_TRANSFER_WORKERS, max(1, len(tasks)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(task) for task in tasks]
+            for future in futures:
+                future.result()
 
         # Build completion message
         if failed == 0:
             message = f"Successfully deleted {successful} items"
-            self.app.call_later(lambda: self._on_delete_success(message))
+            dispatch_to_ui(target_app, lambda: self._on_delete_success(message))
         elif successful == 0:
             error = Exception(f"All {failed} deletions failed")
-            self.app.call_later(lambda: self._on_delete_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_delete_error(error))
         else:
             message = f"Deleted {successful} items, {failed} failed"
-            self.app.call_later(lambda: self._on_delete_partial(message))
+            dispatch_to_ui(target_app, lambda: self._on_delete_partial(message))
 
     def _update_progress(self, text: str) -> None:
         """Update progress text on the main thread."""

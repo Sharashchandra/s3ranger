@@ -325,3 +325,71 @@ async def test_move_screen_operation_and_failure_recovery(monkeypatch, move, fai
                 destination_s3_bucket="beta",
                 destination_s3_prefix="destination/docs/",
             )
+
+
+@pytest.mark.parametrize("outcome", ["success", "partial", "exception"])
+async def test_multi_delete_batches_same_bucket_files(monkeypatch, outcome):
+    mock_storage(monkeypatch)
+    uris = ["s3://alpha/a.txt", "s3://alpha/b.txt"]
+    objs = [
+        {"key": "a.txt", "is_folder": False, "size": "1 B"},
+        {"key": "b.txt", "is_folder": False, "size": "2 B"},
+    ]
+    delete_files = Mock(
+        return_value=[] if outcome == "success" else [{"Key": "b.txt", "Code": "AccessDenied"}]
+    )
+    if outcome == "exception":
+        delete_files.side_effect = RuntimeError("batch failed")
+    monkeypatch.setattr(S3, "delete_files", delete_files)
+    application = app()
+    results = []
+    async with application.run_test(size=(120, 40)) as pilot:
+        modal = MultiDeleteModal(uris, objs)
+        application.push_screen(modal, results.append)
+        await pilot.pause()
+        await pilot.click("#delete-btn")
+        await wait_until(pilot, lambda: not modal.is_deleting)
+        delete_files.assert_called_once_with(bucket_name="alpha", keys=["a.txt", "b.txt"])
+        if outcome == "exception":
+            assert application.screen is modal
+            await pilot.press("escape")
+            assert results == [False]
+        else:
+            await wait_until(pilot, lambda: bool(results))
+            assert results == [True]
+
+
+@pytest.mark.parametrize("delete_errors", [[], [{"Key": "source/a.txt"}]])
+async def test_move_screen_batches_multiple_file_deletes(monkeypatch, delete_errors):
+    mock_storage(monkeypatch)
+    objs = [
+        {"key": "a.txt", "is_folder": False},
+        {"key": "b.txt", "is_folder": False},
+    ]
+    copy_file = Mock()
+    delete_files = Mock(return_value=delete_errors)
+    monkeypatch.setattr(S3, "copy_file", copy_file)
+    monkeypatch.setattr(S3, "delete_files", delete_files)
+    application = app()
+    results = []
+    async with application.run_test(size=(120, 40)) as pilot:
+        screen = MoveScreen("alpha", "source/", objs, is_move=True)
+        application.push_screen(screen, results.append)
+        await pilot.pause()
+        objects = screen.query_one("ObjectList")
+        objects.set_bucket("beta")
+        await wait_until(pilot, lambda: not objects.is_loading)
+        objects.current_prefix = "dest/"
+        await pilot.press("ctrl+enter")
+        await wait_until(pilot, lambda: not screen.is_processing)
+        assert copy_file.call_count == 2
+        delete_files.assert_called_once_with(
+            bucket_name="alpha", keys=["source/a.txt", "source/b.txt"]
+        )
+        if delete_errors:
+            assert application.screen is screen
+            await pilot.press("escape")
+            assert results == [False]
+        else:
+            await wait_until(pilot, lambda: bool(results))
+            assert results == [True]

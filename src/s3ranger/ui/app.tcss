@@ -1039,6 +1039,7 @@ ObjectList {
 
 /* Object Item Component (ListView Item) */
 ObjectItem {
+    layout: horizontal;
     height: auto;
     padding: 1 1;
     border-left: solid transparent;
@@ -1052,11 +1053,6 @@ ObjectItem:hover {
 
 ObjectItem > * {
     background: transparent;
-}
-
-ObjectItem Horizontal {
-    height: auto;
-    min-height: 0;
 }
 
 /* Object Item Selection States - More specific selectors */
@@ -1141,15 +1137,15 @@ ListView#object-list > ListItem.-highlight .object-checkbox {
 }
 
 /* Selected items - checkbox in primary color for better visibility */
-ObjectItem.selected .object-checkbox {
+.object-checkbox.selected {
     color: $primary !important;
 }
 
 /* Selected items when highlighted - use background for contrast */
-ListView#object-list > ObjectItem.selected.-active .object-checkbox,
-ListView#object-list > ObjectItem.selected:focus .object-checkbox,
-ListView#object-list > ObjectItem.selected.-cursor .object-checkbox,
-ListView#object-list > ObjectItem.selected.-highlight .object-checkbox {
+ListView#object-list > ObjectItem.-active .object-checkbox.selected,
+ListView#object-list > ObjectItem:focus .object-checkbox.selected,
+ListView#object-list > ObjectItem.-cursor .object-checkbox.selected,
+ListView#object-list > ObjectItem.-highlight .object-checkbox.selected {
     color: $background !important;
 }
 
@@ -1208,7 +1204,7 @@ ListView#object-list > ObjectItem.selected.-highlight .object-checkbox {
 }
 
 /* Selected object item styling */
-ObjectItem.selected .object-checkbox {
+.object-checkbox.selected {
     color: $success;
 }
 

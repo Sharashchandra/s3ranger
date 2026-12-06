@@ -1,5 +1,7 @@
 """Multi-file download modal for S3Ranger."""
 
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import os
 import threading
 
@@ -12,8 +14,11 @@ from textual.widgets import Button, Input, Label, Static
 from textual_fspicker import SelectDirectory
 
 from s3ranger.gateways.s3 import S3
-from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY
+from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY, MAX_TRANSFER_WORKERS
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
+
+logger = logging.getLogger(__name__)
 
 
 class MultiDownloadModal(ModalScreen[bool]):
@@ -212,45 +217,59 @@ class MultiDownloadModal(ModalScreen[bool]):
         self.is_downloading = True
 
         # Use threading to download asynchronously
-        thread = threading.Thread(target=self._download_async, args=(destination,), daemon=True)
+        app = self.app
+        thread = threading.Thread(target=self._download_async, args=(destination, app), daemon=True)
         thread.start()
 
-    def _download_async(self, destination: str) -> None:
-        """Asynchronously perform the download operation for multiple files."""
-        total = len(self.s3_paths)
+    def _download_async(self, destination: str, app=None) -> None:
+        """Asynchronously download multiple items concurrently."""
+        target_app = app or self.app
+        items = list(zip(self.s3_paths, self.selected_objects))
+        total = len(items)
+        lock = threading.Lock()
+        completed = 0
         successful = 0
         failed = 0
 
-        for i, (s3_path, obj) in enumerate(zip(self.s3_paths, self.selected_objects)):
+        def download_one(item: tuple[str, dict]) -> None:
+            nonlocal completed, successful, failed
+            s3_path, obj = item
+            file_name = obj.get("key", "Unknown")
+            ok = False
             try:
-                # Update progress
-                file_name = obj.get("key", "Unknown")
-                progress_text = f"Downloading {i + 1}/{total}: {file_name}"
-                self.app.call_later(lambda t=progress_text: self._update_progress(t))
-
-                # Perform the download
-                is_folder = obj.get("is_folder", False)
-                if is_folder:
+                if obj.get("is_folder", False):
                     S3.download_directory(s3_uri=s3_path, local_dir_path=destination)
                 else:
                     S3.download_file(s3_uri=s3_path, local_dir_path=destination)
-
-                successful += 1
-
+                ok = True
             except Exception as e:
-                failed += 1
-                print(f"Failed to download {s3_path}: {e}")
+                logger.debug("Failed to download %s: %s", s3_path, e)
+
+            with lock:
+                completed += 1
+                if ok:
+                    successful += 1
+                else:
+                    failed += 1
+                progress_text = f"Downloading {completed}/{total}: {file_name}"
+            dispatch_to_ui(target_app, lambda t=progress_text: self._update_progress(t))
+
+        worker_count = min(MAX_TRANSFER_WORKERS, max(1, total))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(download_one, item) for item in items]
+            for future in futures:
+                future.result()
 
         # Build completion message
         if failed == 0:
             message = f"Successfully downloaded {successful} items to {destination}"
-            self.app.call_later(lambda: self._on_download_success(message))
+            dispatch_to_ui(target_app, lambda: self._on_download_success(message))
         elif successful == 0:
             error = Exception(f"All {failed} downloads failed")
-            self.app.call_later(lambda: self._on_download_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_download_error(error))
         else:
             message = f"Downloaded {successful} items, {failed} failed"
-            self.app.call_later(lambda: self._on_download_partial(message))
+            dispatch_to_ui(target_app, lambda: self._on_download_partial(message))
 
     def _update_progress(self, text: str) -> None:
         """Update progress text on the main thread."""
