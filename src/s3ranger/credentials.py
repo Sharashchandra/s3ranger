@@ -1,4 +1,7 @@
+import configparser
 from dataclasses import dataclass
+import os
+from pathlib import Path
 
 
 @dataclass
@@ -116,3 +119,42 @@ def resolve_credentials(
     )
 
     return chain.resolve(context)
+
+
+def list_available_aws_profiles() -> list[str]:
+    """Discover available AWS profile names from shared credentials and config files."""
+    profiles: set[str] = set()
+    cred_path = Path(
+        os.environ.get("AWS_SHARED_CREDENTIALS_FILE") or (Path.home() / ".aws" / "credentials")
+    )
+    cfg_path = Path(
+        os.environ.get("AWS_CONFIG_FILE") or (Path.home() / ".aws" / "config")
+    )
+
+    if cred_path.is_file():
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(cred_path)
+            for section in parser.sections():
+                name = section.strip()
+                if name:
+                    profiles.add(name)
+        except Exception:
+            pass
+
+    if cfg_path.is_file():
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(cfg_path)
+            for section in parser.sections():
+                name = section.strip()
+                if name.startswith("profile "):
+                    name = name[len("profile ") :].strip()
+                if name:
+                    profiles.add(name)
+        except Exception:
+            pass
+
+    profiles.add("default")
+    ordered = sorted(p for p in profiles if p != "default")
+    return ["default", *ordered]

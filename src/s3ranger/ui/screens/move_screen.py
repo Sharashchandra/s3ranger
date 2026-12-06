@@ -12,6 +12,7 @@ from textual.widgets import Footer, Label, ListView
 
 from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import S3
+from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
 from s3ranger.ui.constants import MAX_TRANSFER_WORKERS
 from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets.bucket_list import BucketList
@@ -54,6 +55,8 @@ class MoveScreen(Screen[bool]):
         self.is_move = is_move
         self.destination_bucket = ""
         self.destination_prefix = ""
+        self._active_transfer: TransferProgress | None = None
+        self._progress_modal = None
 
     def compose(self) -> ComposeResult:
         """Create the layout for the move screen."""
@@ -130,7 +133,7 @@ class MoveScreen(Screen[bool]):
             message = f"{operation} {file_count} {file_word}..."
 
             # Store the modal reference so we can dismiss it later
-            self._progress_modal = ProgressModal(message)
+            self._progress_modal = ProgressModal(message, on_cancel=self._cancel_active_transfer)
             self.app.push_screen(self._progress_modal)
         else:
             # Hide progress modal
@@ -140,6 +143,14 @@ class MoveScreen(Screen[bool]):
                 except Exception:
                     pass
                 self._progress_modal = None
+
+    def _cancel_active_transfer(self) -> None:
+        if self._active_transfer is not None:
+            self._active_transfer.cancel()
+
+    def _on_transfer_progress(self, snapshot: TransferSnapshot) -> None:
+        if self._progress_modal is not None:
+            self._progress_modal.update_transfer(snapshot)
 
     def action_switch_panel(self) -> None:
         """Switch focus between bucket list and object list."""
@@ -222,14 +233,24 @@ class MoveScreen(Screen[bool]):
             return
 
         # Start processing
+        app = self.app
+        transfer = TransferProgress(
+            on_update=lambda snap: dispatch_to_ui(app, lambda s=snap: self._on_transfer_progress(s)),
+        )
+        self._active_transfer = transfer
         self.is_processing = True
 
         # Execute move/copy in background thread
-        app = self.app
-        thread = threading.Thread(target=self._execute_operation, args=(app,), daemon=True)
+        thread = threading.Thread(
+            target=self._execute_operation, args=(app, transfer), daemon=True
+        )
         thread.start()
 
-    def _execute_operation(self, app=None) -> None:
+    def _execute_operation(
+        self,
+        app=None,
+        transfer: TransferProgress | None = None,
+    ) -> None:
         """Execute the move or copy operation concurrently in background thread."""
         target_app = app or self.app
         try:
@@ -238,6 +259,7 @@ class MoveScreen(Screen[bool]):
             folders = [obj for obj in self.selected_objects if obj.get("is_folder", False)]
             files = [obj for obj in self.selected_objects if not obj.get("is_folder", False)]
             batch_move_files = self.is_move and len(files) > 1
+            dir_kwargs = {"progress": transfer} if transfer is not None else {}
 
             tasks = []
             for obj in folders:
@@ -250,6 +272,7 @@ class MoveScreen(Screen[bool]):
                         source_s3_prefix=sp,
                         destination_s3_bucket=self.destination_bucket,
                         destination_s3_prefix=dp,
+                        **dir_kwargs,
                     )
                 )
 
@@ -278,14 +301,27 @@ class MoveScreen(Screen[bool]):
                         )
                     )
 
+            def run_task(task) -> None:
+                if transfer is not None:
+                    transfer.check_cancelled()
+                task()
+
             worker_count = min(MAX_TRANSFER_WORKERS, max(1, len(tasks)))
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                futures = [executor.submit(task) for task in tasks]
+                futures = [executor.submit(run_task, task) for task in tasks]
                 for future in futures:
                     future.result()
 
+            if transfer is not None:
+                transfer.check_cancelled()
+
             if batch_move_files:
-                errors = S3.delete_files(bucket_name=self.source_bucket, keys=copied_source_keys)
+                cancel_kwargs = {"cancel_event": transfer.cancel_event} if transfer is not None else {}
+                errors = S3.delete_files(
+                    bucket_name=self.source_bucket,
+                    keys=copied_source_keys,
+                    **cancel_kwargs,
+                )
                 if errors:
                     raise RuntimeError(f"Failed to delete {len(errors)} source files after move")
 
@@ -297,17 +333,28 @@ class MoveScreen(Screen[bool]):
             message = f"{operation_name.capitalize()}d {file_count} {file_word} to s3://{self.destination_bucket}/{self.destination_prefix}"
             dispatch_to_ui(target_app, lambda: self._on_success(message))
 
+        except TransferCancelledError:
+            dispatch_to_ui(target_app, self._on_cancelled)
         except Exception as e:
             dispatch_to_ui(target_app, lambda error=e: self._on_error(error))
 
     def _on_success(self, message: str) -> None:
         """Handle successful operation."""
+        self._active_transfer = None
         self.is_processing = False
         self.notify(message, severity="information")
         self.dismiss(True)
 
+    def _on_cancelled(self) -> None:
+        """Handle user-cancelled move/copy."""
+        self._active_transfer = None
+        self.is_processing = False
+        operation_name = "Move" if self.is_move else "Copy"
+        self.notify(f"{operation_name} cancelled", severity="warning")
+
     def _on_error(self, error: Exception) -> None:
         """Handle operation error."""
+        self._active_transfer = None
         self.is_processing = False
         operation_name = "move" if self.is_move else "copy"
         self.notify(f"{operation_name.capitalize()} failed: {str(error)}", severity="error")

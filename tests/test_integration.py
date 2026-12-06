@@ -190,3 +190,57 @@ async def test_ui_browse_upload_download(storage, rustfs, tmp_path):
             pilot, lambda: not isinstance(application.screen, DownloadModal), timeout=15
         )
         assert (tmp_path / "existing.txt").read_bytes() == b"existing"
+
+
+def test_presigned_url_metadata_tags_and_byte_progress(storage, tmp_path):
+    from s3ranger.gateways.transfer import TransferProgress
+
+    _, (source, _) = storage
+    payload = b"hello rustfs phase 2 " * 2048
+    local = tmp_path / "phase2.txt"
+    local.write_bytes(payload)
+
+    up_events = []
+    up_progress = TransferProgress(on_update=up_events.append, throttle_seconds=0.0)
+    S3.upload_file(
+        local_file_path=str(local),
+        bucket_name=source,
+        prefix="meta/",
+        progress=up_progress,
+    )
+    assert up_progress.total_bytes == len(payload)
+    assert up_progress.bytes_transferred == len(payload)
+    assert up_events and up_events[-1].percent == 100.0
+
+    key = "meta/phase2.txt"
+    url = S3.generate_presigned_url(bucket_name=source, key=key, expires_in=300)
+    assert source in url and "phase2.txt" in url
+    assert source in S3.get_object_https_url(bucket_name=source, key=key)
+
+    S3.update_object_metadata(
+        bucket_name=source,
+        key=key,
+        content_type="text/plain",
+        cache_control="max-age=120",
+        metadata={"env": "integration"},
+    )
+    meta = S3.get_object_metadata(bucket_name=source, key=key)
+    assert meta["content_length"] == len(payload)
+    assert meta["content_type"] == "text/plain"
+    assert meta["metadata"].get("env") == "integration"
+
+    S3.put_object_tags(bucket_name=source, key=key, tags={"suite": "rustfs"})
+    assert S3.get_object_tags(bucket_name=source, key=key) == {"suite": "rustfs"}
+    S3.put_object_tags(bucket_name=source, key=key, tags={})
+    assert S3.get_object_tags(bucket_name=source, key=key) == {}
+
+    dl_progress = TransferProgress(throttle_seconds=0.0)
+    dest_file = tmp_path / "downloaded.txt"
+    S3.download_file(
+        bucket_name=source,
+        prefix=key,
+        local_dir_path=str(dest_file),
+        progress=dl_progress,
+    )
+    assert dest_file.read_bytes() == payload
+    assert dl_progress.bytes_transferred == len(payload)

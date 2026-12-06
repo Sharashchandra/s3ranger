@@ -6,11 +6,12 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.reactive import reactive
-from textual.widgets import Label, ListItem, ListView, LoadingIndicator, Static
+from textual.widgets import Input, Label, ListItem, ListView, LoadingIndicator, Static
 
 from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import PREVIEW_LIMIT, S3
 from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY, OBJECT_LIST_PAGE_SIZE, SCROLL_THRESHOLD_ITEMS
+from s3ranger.ui.modals.actions_modal import ActionsModal, ObjectAction
 from s3ranger.ui.modals.preview_modal import PreviewModal
 from s3ranger.ui.utils import dispatch_to_ui, format_file_size, format_folder_display_text
 from s3ranger.ui.widgets.breadcrumb import Breadcrumb
@@ -43,13 +44,17 @@ _FOLDERS_ONLY_BLOCKED_ACTIONS = frozenset(
         "toggle_selection",
         "select_all",
         "clear_selection",
+        "toggle_filter",
+        "copy_url",
+        "inspect_object",
+        "open_actions",
     }
 )
 _SELECTION_REQUIRED_ACTIONS = frozenset(
     {"preview", "download", "delete_item", "rename_item", "move", "copy"}
 )
 _MULTI_SELECT_BLOCKED_ACTIONS = frozenset(
-    {"preview", "upload", "rename_item", "show_sort_overlay"}
+    {"preview", "upload", "rename_item", "show_sort_overlay", "copy_url", "inspect_object"}
 )
 _SIZE_UNITS = (
     ("TB", 1024**4),
@@ -172,15 +177,19 @@ class ObjectList(Static):
     """Right panel widget displaying the contents of the selected S3 bucket."""
 
     BINDINGS = [
-        Binding("p", "preview", "Preview"),
-        Binding("d", "download", "Download"),
+        Binding("p", "preview", "Preview", show=False),
+        Binding("d", "download", "Download", show=False),
         Binding("u", "upload", "Upload"),
-        Binding("delete", "delete_item", "Delete"),
-        Binding("ctrl+k", "rename_item", "Rename"),
-        Binding("m", "move", "Move"),
-        Binding("c", "copy", "Copy"),
+        Binding("delete", "delete_item", "Delete", show=False),
+        Binding("ctrl+k", "rename_item", "Rename", show=False),
+        Binding("m", "move", "Move", show=False),
+        Binding("c", "copy", "Copy", show=False),
+        Binding("y", "copy_url", "Copy URL", show=False),
+        Binding("i", "inspect_object", "Info", show=False),
+        Binding("ctrl+f", "toggle_filter", "Filter"),
         Binding("ctrl+s", "show_sort_overlay", "Sort"),
         Binding("space", "toggle_selection", "Select"),
+        Binding("a", "open_actions", "Actions"),
         Binding("ctrl+a", "select_all", "Select All", show=False),
         Binding("escape", "clear_selection", "Clear Selection", show=False),
     ]
@@ -189,6 +198,7 @@ class ObjectList(Static):
     objects: list[dict] = reactive([])
     current_bucket: str = reactive("")
     current_prefix: str = reactive("")
+    filter_text: str = reactive("")
     is_loading: bool = reactive(False)
     is_loading_more: bool = reactive(False)
     has_more_objects: bool = reactive(False)
@@ -236,6 +246,8 @@ class ObjectList(Static):
         self._unsorted_file_objects: list[dict] = []
         self._pending_append_items = None
         self._load_generation = 0
+        self._server_search_prefix: str = ""
+        self._suppress_bucket_watch: bool = False
 
     def _batch_update(self):
         return self.app.batch_update() if self.is_mounted else nullcontext()
@@ -264,6 +276,12 @@ class ObjectList(Static):
     def compose(self) -> ComposeResult:
         with Vertical(id="object-list-container"):
             yield Breadcrumb()
+            with Horizontal(id="object-filter-bar"):
+                yield Input(
+                    placeholder="Filter objects... (Enter: prefix jump / s3://... · Esc: close)",
+                    id="object-filter-input",
+                )
+                yield Static("", id="object-filter-status")
             with Horizontal(id="object-list-header"):
                 if not self.folders_only:
                     yield Label("", classes="object-checkbox-header")
@@ -289,10 +307,16 @@ class ObjectList(Static):
         self._saved_scroll_position = None
         self._pending_append_items = None
         self._load_generation = 0
+        self._server_search_prefix = ""
 
         try:
             loading_more = self.query_one("#object-loading-more", Static)
             loading_more.display = False
+        except Exception:
+            pass
+        try:
+            filter_bar = self.query_one("#object-filter-bar", Horizontal)
+            filter_bar.display = False
         except Exception:
             pass
 
@@ -352,7 +376,10 @@ class ObjectList(Static):
     # Reactive watchers
     def watch_current_bucket(self, bucket_name: str) -> None:
         """React to bucket changes."""
+        if self._suppress_bucket_watch:
+            return
         if bucket_name:
+            self._reset_filter_state(hide=True)
             self._clear_all_selections()
             self._clear_selection()
             self.is_loading = True
@@ -503,10 +530,11 @@ class ObjectList(Static):
         generation = self._load_generation
 
         enable_pagination = getattr(self.app, "enable_pagination", True)
-        if not force_refresh:
+        effective_prefix = self._get_effective_fetch_prefix()
+        if not force_refresh and not self._server_search_prefix:
             cached = listing_cache.get_prefix(
                 self.current_bucket,
-                self.current_prefix,
+                effective_prefix,
                 enable_pagination=enable_pagination,
             )
             if cached is not None:
@@ -519,16 +547,15 @@ class ObjectList(Static):
                     from_cache=True,
                 )
                 return
-        else:
+        elif force_refresh:
             listing_cache.invalidate_prefix(self.current_bucket, self.current_prefix)
 
         self._is_fetching = True
         app = self.app
         bucket = self.current_bucket
-        prefix = self.current_prefix
         thread = threading.Thread(
             target=self._fetch_objects,
-            args=(None, False, generation, app, bucket, prefix),
+            args=(None, False, generation, app, bucket, effective_prefix),
             daemon=True,
         )
         thread.start()
@@ -549,7 +576,7 @@ class ObjectList(Static):
         generation = self._load_generation
         app = self.app
         bucket = self.current_bucket
-        prefix = self.current_prefix
+        prefix = self._get_effective_fetch_prefix()
         thread = threading.Thread(
             target=self._fetch_objects,
             args=(self._continuation_token, True, generation, app, bucket, prefix),
@@ -640,7 +667,7 @@ class ObjectList(Static):
         self._continuation_token = next_token
         self.has_more_objects = next_token is not None
 
-        if not from_cache and self.current_bucket:
+        if not from_cache and self.current_bucket and not self._server_search_prefix:
             enable_pagination = getattr(self.app, "enable_pagination", True)
             listing_cache.set_prefix(
                 self.current_bucket,
@@ -659,12 +686,9 @@ class ObjectList(Static):
             parent = [self._create_parent_dir_object()] if self.current_prefix else []
             ui_objects = parent + self._unsorted_folder_objects + self._unsorted_file_objects
             self._unsorted_objects = ui_objects
-            self._preserve_position_on_update = True
-            self._pending_append_items = new_folder_objects + new_file_objects
-            if self.sort_column is not None:
-                self.objects = self._sort_objects(ui_objects, self.sort_column, self.sort_ascending)
-            else:
-                self.objects = ui_objects
+            self._preserve_position_on_update = not bool(self.filter_text)
+            self._pending_append_items = None if self.filter_text else (new_folder_objects + new_file_objects)
+            self.objects = self._apply_filter_and_sort(ui_objects)
             self.is_loading_more = False
         else:
             self._unsorted_folder_objects = new_folder_objects
@@ -674,13 +698,11 @@ class ObjectList(Static):
             self._unsorted_objects = ui_objects
             self._preserve_position_on_update = False
             self._pending_append_items = None
-            if self.sort_column is not None:
-                self.objects = self._sort_objects(ui_objects, self.sort_column, self.sort_ascending)
-            else:
-                self.objects = ui_objects
+            self.objects = self._apply_filter_and_sort(ui_objects)
             self.is_loading = False
             self.call_after_refresh(self._focus_first_item)
 
+        self._update_filter_status()
         self._execute_completion_callback()
 
     def _on_objects_error(
@@ -842,6 +864,7 @@ class ObjectList(Static):
 
     def _prepare_for_navigation(self) -> None:
         """Prepare UI for folder navigation."""
+        self._reset_filter_state(hide=True)
         self._clear_selection()
         self._selected_keys.clear()
         self.selected_count = 0
@@ -887,6 +910,438 @@ class ObjectList(Static):
     def focus_list(self) -> None:
         """Focus the object list view."""
         self._focus_first_item()
+
+    def _get_effective_fetch_prefix(self) -> str:
+        """Return the S3 Prefix used when fetching objects (including active server search)."""
+        if self._server_search_prefix:
+            return f"{self.current_prefix}{self._server_search_prefix}"
+        return self.current_prefix
+
+    def _apply_filter_and_sort(self, ui_objects: list[dict]) -> list[dict]:
+        """Apply local substring filter (if any) and active sort column."""
+        filtered = ui_objects
+        if self.filter_text and not self._server_search_prefix:
+            needle = self.filter_text.lower()
+            filtered = [
+                obj
+                for obj in ui_objects
+                if obj.get("key") == PARENT_DIR_KEY or needle in obj.get("key", "").lower()
+            ]
+        if self.sort_column is not None:
+            return self._sort_objects(filtered, self.sort_column, self.sort_ascending)
+        return filtered
+
+    def _reset_filter_state(self, *, hide: bool = False) -> None:
+        """Clear filter input, local filter text, and any server-side search prefix."""
+        self._server_search_prefix = ""
+        self.filter_text = ""
+        try:
+            filter_input = self.query_one("#object-filter-input", Input)
+            filter_input.value = ""
+            if hide:
+                self.query_one("#object-filter-bar", Horizontal).display = False
+            self.query_one("#object-filter-status", Static).update("")
+        except Exception:
+            pass
+
+    def _update_filter_status(self) -> None:
+        """Update the match-count / prefix-jump badge in the object filter bar."""
+        try:
+            status = self.query_one("#object-filter-status", Static)
+            if self._server_search_prefix:
+                count = sum(1 for o in self.objects if o.get("key") != PARENT_DIR_KEY)
+                status.update(f"S3: {self._server_search_prefix}* ({count})")
+            elif self.filter_text:
+                if self.filter_text.startswith("s3://") or self.filter_text.endswith("/") or self.filter_text.startswith("/"):
+                    status.update("Enter: jump")
+                else:
+                    matched = sum(1 for o in self.objects if o.get("key") != PARENT_DIR_KEY)
+                    total = sum(1 for o in self._unsorted_objects if o.get("key") != PARENT_DIR_KEY)
+                    status.update(f"{matched}/{total}")
+            else:
+                status.update("")
+        except Exception:
+            pass
+
+    def action_toggle_filter(self) -> None:
+        """Show and focus the object filter / prefix jump bar."""
+        if not self.current_bucket:
+            self.notify("Select a bucket first", severity="warning")
+            return
+        try:
+            filter_bar = self.query_one("#object-filter-bar", Horizontal)
+            filter_input = self.query_one("#object-filter-input", Input)
+            filter_bar.display = True
+            filter_input.focus()
+        except Exception:
+            pass
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Filter currently loaded objects locally as the user types."""
+        if event.input.id != "object-filter-input":
+            return
+        new_value = event.value
+        if self._server_search_prefix and not new_value:
+            self._server_search_prefix = ""
+            self.filter_text = ""
+            self._load_bucket_objects()
+            return
+        self.filter_text = new_value
+        if not self._server_search_prefix:
+            self.objects = self._apply_filter_and_sort(self._unsorted_objects)
+        self._update_filter_status()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Handle Enter inside the object filter bar: prefix jump, server search, or focus list."""
+        if event.input.id != "object-filter-input":
+            return
+        query = event.value.strip()
+        if not query:
+            self._reset_filter_state(hide=True)
+            self.objects = self._apply_filter_and_sort(self._unsorted_objects)
+            self._focus_first_item()
+            return
+
+        if query.startswith("s3://"):
+            bucket, prefix = S3.resolve_s3_location(query)
+            if not bucket:
+                self.notify("Invalid S3 URI", severity="error")
+                return
+            self.jump_to_s3_path(bucket, prefix)
+            return
+
+        if query.startswith("/") or query.endswith("/"):
+            target_prefix = query.lstrip("/") if query.startswith("/") else f"{self.current_prefix}{query}"
+            if target_prefix and not target_prefix.endswith("/"):
+                target_prefix += "/"
+            self.jump_to_s3_path(self.current_bucket, target_prefix)
+            return
+
+        if self.has_more_objects:
+            self._server_search_prefix = query
+            self._clear_selection()
+            self.is_loading = True
+            self._load_bucket_objects()
+            return
+
+        # All objects are already loaded; move focus to filtered results.
+        self._focus_first_item()
+
+    def jump_to_s3_path(self, bucket: str, prefix: str = "") -> None:
+        """Jump directly to a bucket and prefix via server-side S3 listing."""
+        normalized_prefix = prefix.lstrip("/")
+        if normalized_prefix and not normalized_prefix.endswith("/"):
+            normalized_prefix += "/"
+        self._prepare_for_navigation()
+        self._suppress_bucket_watch = True
+        try:
+            self.current_bucket = bucket
+        finally:
+            self._suppress_bucket_watch = False
+        self.current_prefix = normalized_prefix
+        self._update_breadcrumb()
+        self._load_bucket_objects()
+
+    def _get_single_target_object(self) -> dict | None:
+        """Return single checkbox-selected object, or highlighted object if none selected."""
+        if self.selected_count > 1:
+            return None
+        if self.selected_count == 1:
+            selected = self.get_selected_objects()
+            return selected[0] if selected else None
+        focused = self.get_focused_object()
+        if focused and focused.get("key") != PARENT_DIR_KEY:
+            return focused
+        return None
+
+    def _is_object_previewable(self, obj: dict | None) -> bool:
+        """Return True if the object is a previewable text file under PREVIEW_LIMIT."""
+        if (
+            not obj
+            or obj.get("is_folder")
+            or not self.current_bucket
+            or self.is_loading
+            or self.folders_only
+        ):
+            return False
+        if self._get_file_extension(obj.get("key", "")) not in TEXT_PREVIEW_EXTENSIONS:
+            return False
+        return obj.get("size_bytes", 0) < PREVIEW_LIMIT
+
+    def get_contextual_selection_actions(self) -> list[ObjectAction]:
+        """Return contextually valid actions in priority order for the current selection."""
+        if self.folders_only or self.selected_count <= 0:
+            return []
+
+        if self.selected_count == 1:
+            selected = self.get_selected_objects()
+            target = selected[0] if selected else None
+            is_folder = bool(target and target.get("is_folder"))
+            actions: list[ObjectAction] = []
+            if self._is_object_previewable(target):
+                actions.append(
+                    ObjectAction(
+                        action="preview",
+                        key="p",
+                        key_display="p",
+                        label="Preview",
+                        description="Preview text file (<10 MB)",
+                    )
+                )
+            actions.extend(
+                [
+                    ObjectAction(
+                        action="download",
+                        key="d",
+                        key_display="d",
+                        label="Download",
+                        description=(
+                            "Download selected folder" if is_folder else "Download selected file"
+                        ),
+                    ),
+                    ObjectAction(
+                        action="move",
+                        key="m",
+                        key_display="m",
+                        label="Move",
+                        description="Move to another location",
+                    ),
+                    ObjectAction(
+                        action="copy",
+                        key="c",
+                        key_display="c",
+                        label="Copy",
+                        description="Copy to another location",
+                    ),
+                    ObjectAction(
+                        action="delete_item",
+                        key="delete",
+                        key_display="del",
+                        label="Delete",
+                        description=(
+                            "Delete selected folder" if is_folder else "Delete selected file"
+                        ),
+                        danger=True,
+                    ),
+                    ObjectAction(
+                        action="rename_item",
+                        key="ctrl+k",
+                        key_display="^k",
+                        label="Rename",
+                        description="Rename selected item",
+                    ),
+                    ObjectAction(
+                        action="copy_url",
+                        key="y",
+                        key_display="y",
+                        label="Copy URL",
+                        description="Copy S3 URI, HTTPS, or presigned URL",
+                    ),
+                ]
+            )
+            if target is not None and not is_folder:
+                actions.append(
+                    ObjectAction(
+                        action="inspect_object",
+                        key="i",
+                        key_display="i",
+                        label="Info",
+                        description="Inspect/edit metadata and tags",
+                    )
+                )
+            return actions
+
+        return [
+            ObjectAction(
+                action="download",
+                key="d",
+                key_display="d",
+                label="Download",
+                description=f"Download {self.selected_count} selected items",
+            ),
+            ObjectAction(
+                action="move",
+                key="m",
+                key_display="m",
+                label="Move",
+                description=f"Move {self.selected_count} selected items",
+            ),
+            ObjectAction(
+                action="copy",
+                key="c",
+                key_display="c",
+                label="Copy",
+                description=f"Copy {self.selected_count} selected items",
+            ),
+            ObjectAction(
+                action="delete_item",
+                key="delete",
+                key_display="del",
+                label="Delete",
+                description=f"Delete {self.selected_count} selected items",
+                danger=True,
+            ),
+        ]
+
+    def get_contextual_browse_actions(self) -> list[ObjectAction]:
+        """Return contextually valid actions when browsing without checkbox selection."""
+        if self.folders_only or not self.current_bucket:
+            return []
+
+        target = self._get_single_target_object()
+        actions: list[ObjectAction] = []
+        if target is not None:
+            actions.append(
+                ObjectAction(
+                    action="toggle_selection",
+                    key="space",
+                    key_display="space",
+                    label="Select",
+                    description="Select highlighted item",
+                )
+            )
+        actions.append(
+            ObjectAction(
+                action="upload",
+                key="u",
+                key_display="u",
+                label="Upload",
+                description="Upload files to current prefix",
+            )
+        )
+        if target is not None:
+            actions.append(
+                ObjectAction(
+                    action="copy_url",
+                    key="y",
+                    key_display="y",
+                    label="Copy URL",
+                    description="Copy S3 URI, HTTPS, or presigned URL",
+                )
+            )
+            if not target.get("is_folder"):
+                actions.append(
+                    ObjectAction(
+                        action="inspect_object",
+                        key="i",
+                        key_display="i",
+                        label="Info",
+                        description="Inspect/edit metadata and tags",
+                    )
+                )
+        actions.extend(
+            [
+                ObjectAction(
+                    action="toggle_filter",
+                    key="ctrl+f",
+                    key_display="^f",
+                    label="Filter",
+                    description="Filter objects or jump to prefix",
+                ),
+                ObjectAction(
+                    action="show_sort_overlay",
+                    key="ctrl+s",
+                    key_display="^s",
+                    label="Sort",
+                    description="Sort objects by column",
+                ),
+            ]
+        )
+        if any(obj.get("key") != PARENT_DIR_KEY for obj in self.objects):
+            actions.append(
+                ObjectAction(
+                    action="select_all",
+                    key="ctrl+a",
+                    key_display="^a",
+                    label="Select All",
+                    description="Select all items in current view",
+                )
+            )
+        return actions
+
+    def get_actions_modal_title(self) -> str:
+        """Build a concise contextual header title for ActionsModal."""
+        if self.selected_count > 1:
+            return f"Actions — {self.selected_count} items selected"
+        if self.selected_count == 1:
+            selected = self.get_selected_objects()
+            if selected:
+                name = selected[0]["key"] + ("/" if selected[0].get("is_folder") else "")
+                if len(name) > 36:
+                    name = name[:33] + "..."
+                return f"Actions — {name}"
+        location = self.get_current_s3_location() or ""
+        if len(location) > 36:
+            location = location[:33] + "..."
+        return f"Actions — {location}" if location else "Actions"
+
+    def action_open_actions(self) -> None:
+        """Open the contextual Actions popup modal."""
+        if self.folders_only or not self.current_bucket:
+            self.notify("Open a bucket to see available actions", severity="warning")
+            return
+
+        actions = (
+            self.get_contextual_selection_actions()
+            if self.selected_count > 0
+            else self.get_contextual_browse_actions()
+        )
+
+        def on_action_selected(action_name: str | None) -> None:
+            if not action_name:
+                self.call_later(self.focus_list)
+                return
+            getattr(self, f"action_{action_name}")()
+
+        self.app.push_screen(
+            ActionsModal(self.get_actions_modal_title(), actions),
+            on_action_selected,
+        )
+
+    def action_copy_url(self) -> None:
+        """Open the Copy S3 URI / HTTPS URL / Presigned URL modal."""
+        if not self.current_bucket or self.is_loading or self.folders_only:
+            self.notify("Select an object to copy its URL", severity="warning")
+            return
+        if self.selected_count > 1:
+            self.notify("Select a single item to copy its URL", severity="warning")
+            return
+        obj = self._get_single_target_object()
+        if not obj:
+            self.notify("No object selected or focused", severity="warning")
+            return
+        is_folder = obj.get("is_folder", False)
+        full_key = f"{self.current_prefix}{obj['key']}" + ("/" if is_folder else "")
+
+        from s3ranger.ui.modals.copy_url_modal import CopyUrlModal
+
+        self.app.push_screen(
+            CopyUrlModal(self.current_bucket, full_key, is_folder=is_folder),
+            lambda _res=None: self.call_later(self.focus_list),
+        )
+
+    def action_inspect_object(self) -> None:
+        """Open the Object Metadata, Properties & Tags Inspector modal."""
+        if not self.current_bucket or self.is_loading or self.folders_only:
+            self.notify("Select a file to inspect", severity="warning")
+            return
+        if self.selected_count > 1:
+            self.notify("Select a single file to inspect", severity="warning")
+            return
+        obj = self._get_single_target_object()
+        if not obj or obj.get("is_folder"):
+            self.notify("Inspector is available only for files", severity="warning")
+            return
+        full_key = f"{self.current_prefix}{obj['key']}"
+
+        from s3ranger.ui.modals.object_info_modal import ObjectInfoModal
+
+        def on_info_closed(updated: bool | None) -> None:
+            if updated:
+                self.refresh_objects()
+            self.call_later(self.focus_list)
+
+        self.app.push_screen(ObjectInfoModal(self.current_bucket, full_key), on_info_closed)
 
     # Action methods
     def action_preview(self) -> None:
@@ -943,7 +1398,13 @@ class ObjectList(Static):
             from s3ranger.ui.modals.download_modal import DownloadModal
 
             self.app.push_screen(
-                DownloadModal(s3_uri, is_folder, download_directory, download_directory_warning),
+                DownloadModal(
+                    s3_uri,
+                    is_folder,
+                    download_directory,
+                    download_directory_warning,
+                    total_bytes=selected_obj.get("size_bytes", 0) if not is_folder else 0,
+                ),
                 on_download_result,
             )
 
@@ -1098,7 +1559,7 @@ class ObjectList(Static):
                 self.sort_column = column_index
                 self.sort_ascending = False
 
-            self.objects = self._sort_objects(self._unsorted_objects, self.sort_column, self.sort_ascending)
+            self.objects = self._apply_filter_and_sort(self._unsorted_objects)
             self._update_header_sort_indicators()
 
     def _update_header_sort_indicators(self) -> None:
@@ -1245,7 +1706,25 @@ class ObjectList(Static):
             pass
 
     def action_clear_selection(self) -> None:
-        """Clear all selections."""
+        """Close active object filter/search first; otherwise clear checkbox selections."""
+        filter_bar_visible = False
+        try:
+            filter_bar_visible = self.query_one("#object-filter-bar", Horizontal).display
+        except Exception:
+            pass
+
+        if filter_bar_visible or self.filter_text or self._server_search_prefix:
+            had_server_search = bool(self._server_search_prefix)
+            self._reset_filter_state(hide=True)
+            if had_server_search and self.current_bucket:
+                self._clear_selection()
+                self.is_loading = True
+                self._load_bucket_objects()
+            else:
+                self.objects = self._apply_filter_and_sort(self._unsorted_objects)
+                self._focus_first_item()
+            return
+
         self._clear_all_selections()
 
     def _clear_all_selections(self) -> None:

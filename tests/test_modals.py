@@ -2,7 +2,7 @@
 
 import asyncio
 import threading
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 from textual.widgets import Button, Input
@@ -324,6 +324,7 @@ async def test_move_screen_operation_and_failure_recovery(monkeypatch, move, fai
                 source_s3_prefix="source/docs/",
                 destination_s3_bucket="beta",
                 destination_s3_prefix="destination/docs/",
+                progress=ANY,
             )
 
 
@@ -349,7 +350,9 @@ async def test_multi_delete_batches_same_bucket_files(monkeypatch, outcome):
         await pilot.pause()
         await pilot.click("#delete-btn")
         await wait_until(pilot, lambda: not modal.is_deleting)
-        delete_files.assert_called_once_with(bucket_name="alpha", keys=["a.txt", "b.txt"])
+        delete_files.assert_called_once_with(
+            bucket_name="alpha", keys=["a.txt", "b.txt"], cancel_event=ANY
+        )
         if outcome == "exception":
             assert application.screen is modal
             await pilot.press("escape")
@@ -384,7 +387,7 @@ async def test_move_screen_batches_multiple_file_deletes(monkeypatch, delete_err
         await wait_until(pilot, lambda: not screen.is_processing)
         assert copy_file.call_count == 2
         delete_files.assert_called_once_with(
-            bucket_name="alpha", keys=["source/a.txt", "source/b.txt"]
+            bucket_name="alpha", keys=["source/a.txt", "source/b.txt"], cancel_event=ANY
         )
         if delete_errors:
             assert application.screen is screen

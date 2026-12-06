@@ -10,6 +10,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
 from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
 
@@ -42,12 +43,13 @@ class RenameModal(ModalScreen[bool]):
         self.s3_path = s3_path
         self.is_folder = is_folder
         self.current_objects = current_objects or []
+        self._active_transfer: TransferProgress | None = None
 
     def compose(self) -> ComposeResult:
         """Compose the modal layout."""
         with Container(id="rename-dialog"):
             # Progress widget (hidden by default)
-            yield ProgressWidget(text="Renaming...", id="progress-indicator")
+            yield ProgressWidget(text="Renaming...", cancellable=True, id="progress-indicator")
 
             # Dialog header
             with Container(id="rename-dialog-header"):
@@ -201,8 +203,24 @@ class RenameModal(ModalScreen[bool]):
             self.action_rename()
 
     def action_cancel(self) -> None:
-        """Cancel the rename operation."""
+        """Cancel the rename operation (abort active folder rename if in progress)."""
+        if self.is_renaming and self._active_transfer is not None:
+            self._active_transfer.cancel()
+            try:
+                self.query_one("#progress-indicator", ProgressWidget).set_text("Cancelling...")
+            except Exception:
+                pass
+            return
         self.dismiss(False)
+
+    def on_progress_widget_cancel_requested(self, _message: ProgressWidget.CancelRequested) -> None:
+        self.action_cancel()
+
+    def _on_transfer_progress(self, snapshot: TransferSnapshot) -> None:
+        try:
+            self.query_one("#progress-indicator", ProgressWidget).update_determinate(snapshot)
+        except Exception:
+            pass
 
     def action_rename(self) -> None:
         """Start the rename operation."""
@@ -224,16 +242,26 @@ class RenameModal(ModalScreen[bool]):
             return
 
         # Start loading and perform rename asynchronously
+        app = self.app
+        transfer = TransferProgress(
+            label="Renaming...",
+            on_update=lambda snap: dispatch_to_ui(app, lambda s=snap: self._on_transfer_progress(s)),
+        )
+        self._active_transfer = transfer
         self.is_renaming = True
 
         # Use threading to rename asynchronously
-        app = self.app
         thread = threading.Thread(
-            target=self._rename_async, args=(new_name, app), daemon=True
+            target=self._rename_async, args=(new_name, app, transfer), daemon=True
         )
         thread.start()
 
-    def _rename_async(self, new_name: str, app=None) -> None:
+    def _rename_async(
+        self,
+        new_name: str,
+        app=None,
+        transfer: TransferProgress | None = None,
+    ) -> None:
         """Asynchronously perform the rename operation."""
         target_app = app or self.app
         try:
@@ -244,28 +272,26 @@ class RenameModal(ModalScreen[bool]):
 
             # Create new path
             if self.is_folder:
-                # For folders, replace the folder name in the path
                 if current_path.endswith("/"):
                     current_path = current_path[:-1]
                 path_parts = current_path.split("/")
                 path_parts[-1] = new_name
                 new_path = "/".join(path_parts) + "/"
 
-                # Use move_directory for folders
+                kwargs = {"progress": transfer} if transfer is not None else {}
                 S3.move_directory(
                     source_s3_bucket=bucket_name,
                     source_s3_prefix=current_path + "/",
                     destination_s3_bucket=bucket_name,
                     destination_s3_prefix=new_path,
+                    **kwargs,
                 )
                 item_type = "Folder"
             else:
-                # For files, replace the filename in the path
                 path_parts = current_path.split("/")
                 path_parts[-1] = new_name
                 new_path = "/".join(path_parts)
 
-                # Use move_file for files
                 S3.move_file(
                     source_s3_bucket=bucket_name,
                     source_s3_key=current_path,
@@ -279,6 +305,8 @@ class RenameModal(ModalScreen[bool]):
             # Update state on the main thread
             dispatch_to_ui(target_app, lambda: self._on_rename_success(message))
 
+        except TransferCancelledError:
+            dispatch_to_ui(target_app, self._on_rename_cancelled)
         except Exception as e:
             # Handle rename errors gracefully - capture exception in closure
             error = e
@@ -286,11 +314,19 @@ class RenameModal(ModalScreen[bool]):
 
     def _on_rename_success(self, message: str) -> None:
         """Handle successful rename completion."""
+        self._active_transfer = None
         self.is_renaming = False
         self.notify(message, severity="information")
         self.dismiss(True)
 
+    def _on_rename_cancelled(self) -> None:
+        """Handle user-cancelled rename."""
+        self._active_transfer = None
+        self.is_renaming = False
+        self.notify("Rename cancelled", severity="warning")
+
     def _on_rename_error(self, error: Exception) -> None:
         """Handle rename error."""
+        self._active_transfer = None
         self.is_renaming = False
         self.notify(f"Rename failed: {str(error)}", severity="error")

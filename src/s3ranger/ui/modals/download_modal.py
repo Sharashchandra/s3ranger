@@ -12,6 +12,7 @@ from textual.widgets import Button, Input, Label, Static
 from textual_fspicker import SelectDirectory
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
 from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY
 from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
@@ -38,26 +39,22 @@ class DownloadModal(ModalScreen[bool]):
         is_folder: bool = False,
         download_directory: str = DEFAULT_DOWNLOAD_DIRECTORY,
         download_directory_warning: str | None = None,
+        total_bytes: int = 0,
     ) -> None:
-        """Initialize the download modal.
-
-        Args:
-            s3_path: The S3 path to download (e.g., s3://bucket/path/file.txt)
-            is_folder: Whether the path represents a folder or file
-            download_directory: Default download directory
-            download_directory_warning: Warning message about directory fallback
-        """
+        """Initialize the download modal."""
         super().__init__()
         self.s3_path = s3_path
         self.is_folder = is_folder
         self.download_directory = download_directory
         self.download_directory_warning = download_directory_warning
+        self.total_bytes = total_bytes
+        self._active_transfer: TransferProgress | None = None
 
     def compose(self) -> ComposeResult:
         """Compose the modal layout."""
         with Container(id="download-dialog"):
             # Progress widget (hidden by default)
-            yield ProgressWidget(text="Downloading...", id="progress-indicator")
+            yield ProgressWidget(text="Downloading...", cancellable=True, id="progress-indicator")
 
             # Dialog header
             with Container(id="download-dialog-header"):
@@ -171,8 +168,24 @@ class DownloadModal(ModalScreen[bool]):
             download_btn.disabled = not event.value.strip()
 
     def action_cancel(self) -> None:
-        """Cancel the download operation."""
+        """Cancel the download operation (abort active transfer if in progress)."""
+        if self.is_downloading and self._active_transfer is not None:
+            self._active_transfer.cancel()
+            try:
+                self.query_one("#progress-indicator", ProgressWidget).set_text("Cancelling...")
+            except Exception:
+                pass
+            return
         self.dismiss(False)
+
+    def on_progress_widget_cancel_requested(self, _message: ProgressWidget.CancelRequested) -> None:
+        self.action_cancel()
+
+    def _on_transfer_progress(self, snapshot: TransferSnapshot) -> None:
+        try:
+            self.query_one("#progress-indicator", ProgressWidget).update_determinate(snapshot)
+        except Exception:
+            pass
 
     def action_download(self) -> None:
         """Start the download operation."""
@@ -187,28 +200,48 @@ class DownloadModal(ModalScreen[bool]):
         destination = os.path.expanduser(destination)
 
         # Start loading and perform download asynchronously
+        app = self.app
+        transfer = TransferProgress(
+            total_bytes=self.total_bytes,
+            label="Downloading...",
+            on_update=lambda snap: dispatch_to_ui(app, lambda s=snap: self._on_transfer_progress(s)),
+        )
+        self._active_transfer = transfer
+        try:
+            self.query_one("#progress-indicator", ProgressWidget).reset_indeterminate("Downloading...")
+        except Exception:
+            pass
         self.is_downloading = True
 
         # Use threading to download asynchronously
-        app = self.app
-        thread = threading.Thread(target=self._download_async, args=(destination, app), daemon=True)
+        thread = threading.Thread(
+            target=self._download_async, args=(destination, app, transfer), daemon=True
+        )
         thread.start()
 
-    def _download_async(self, destination: str, app=None) -> None:
+    def _download_async(
+        self,
+        destination: str,
+        app=None,
+        transfer: TransferProgress | None = None,
+    ) -> None:
         """Asynchronously perform the download operation."""
         target_app = app or self.app
         try:
+            kwargs = {"progress": transfer} if transfer is not None else {}
             # Perform the download
             if self.is_folder:
-                S3.download_directory(s3_uri=self.s3_path, local_dir_path=destination)
+                S3.download_directory(s3_uri=self.s3_path, local_dir_path=destination, **kwargs)
                 message = f"Directory downloaded to {destination}"
             else:
-                S3.download_file(s3_uri=self.s3_path, local_dir_path=destination)
+                S3.download_file(s3_uri=self.s3_path, local_dir_path=destination, **kwargs)
                 message = f"File downloaded to {destination}"
 
             # Update state on the main thread
             dispatch_to_ui(target_app, lambda: self._on_download_success(message))
 
+        except TransferCancelledError:
+            dispatch_to_ui(target_app, self._on_download_cancelled)
         except Exception as e:
             # Handle download errors gracefully - capture exception in closure
             error = e
@@ -216,12 +249,20 @@ class DownloadModal(ModalScreen[bool]):
 
     def _on_download_success(self, message: str) -> None:
         """Handle successful download completion."""
+        self._active_transfer = None
         self.is_downloading = False
         self.notify(message, severity="information")
         self.dismiss(True)
 
+    def _on_download_cancelled(self) -> None:
+        """Handle user-cancelled download."""
+        self._active_transfer = None
+        self.is_downloading = False
+        self.notify("Download cancelled", severity="warning")
+
     def _on_download_error(self, error: Exception) -> None:
         """Handle download error."""
+        self._active_transfer = None
         self.is_downloading = False
         self.notify(f"Download failed: {str(error)}", severity="error")
 

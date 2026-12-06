@@ -2,10 +2,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container
 from textual.screen import Screen
-from textual.widgets import Footer, ListView
+from textual.widgets import ListView
 
 from s3ranger.ui.modals.help_modal import HelpModal
 from s3ranger.ui.widgets.bucket_list import BucketList
+from s3ranger.ui.widgets.contextual_footer import ContextualFooter
 from s3ranger.ui.widgets.object_list import ObjectList
 from s3ranger.ui.widgets.title_bar import TitleBar
 
@@ -14,8 +15,9 @@ class MainScreen(Screen):
     """Main screen displaying S3 buckets and objects."""
 
     BINDINGS = [
-        Binding("tab", "switch_panel", "Switch Panel"),
+        Binding("tab", "switch_panel", "Panel", tooltip="Switch between bucket and object panels"),
         Binding("ctrl+r", "refresh", "Refresh"),
+        Binding("ctrl+g", "open_switcher", "Switch"),
         Binding("ctrl+h", "help", "Help"),
     ]
 
@@ -28,7 +30,7 @@ class MainScreen(Screen):
                 yield ObjectList(id="object-list")
 
             # Footer with key bindings - now integrated as part of main container
-            yield Footer(id="main-footer")
+            yield ContextualFooter(id="main-footer")
 
     def on_mount(self) -> None:
         """Called when the screen is mounted. Set initial focus."""
@@ -135,6 +137,10 @@ class MainScreen(Screen):
             elif focused_widget == "object_list":
                 object_list = self.query_one("#object-list", ObjectList)
                 object_list.focus()
+
+    def action_open_switcher(self) -> None:
+        """Open the live profile, region, endpoint, and theme switcher."""
+        self.app.action_open_switcher()
 
     def action_help(self) -> None:
         """Show help information"""
