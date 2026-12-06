@@ -8,6 +8,19 @@ from typing import Optional
 import toml
 
 ALLOWED_THEMES = ["Github Dark", "Dracula", "Solarized", "Sepia"]
+COMMON_AWS_REGIONS = (
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2",
+    "eu-west-1",
+    "eu-west-2",
+    "eu-central-1",
+    "ap-south-1",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ap-northeast-1",
+)
 CONFIG_FILE_PATH = Path.home() / ".s3ranger.config"
 
 
@@ -76,6 +89,38 @@ def merge_config_with_cli_args(config: S3Config, **cli_args) -> S3Config:
             merged_config[key] = value
 
     return S3Config(**merged_config)
+
+
+def save_config_updates(
+    updates: dict[str, object],
+    config_file_path: Optional[Path] = None,
+) -> Path:
+    """Persist validated configuration updates to the TOML config file."""
+    config_path = Path(config_file_path) if config_file_path else CONFIG_FILE_PATH
+    existing: dict = {}
+    if config_path.exists():
+        try:
+            with open(config_path, "r") as f:
+                existing = toml.load(f)
+        except Exception:
+            existing = {}
+
+    valid_fields = set(S3Config.__dataclass_fields__)
+    merged = dict(existing)
+    for key, value in updates.items():
+        if key not in valid_fields:
+            continue
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+
+    # Validate merged valid fields before writing
+    S3Config(**{k: v for k, v in merged.items() if k in valid_fields})
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(config_path, "w") as f:
+        toml.dump(merged, f)
+    return config_path
 
 
 def compress_path(path: str) -> str:

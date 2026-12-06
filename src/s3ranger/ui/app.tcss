@@ -44,6 +44,17 @@ Static {
     padding: 0 1;
 }
 
+#footer-selection-badge {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    margin-right: 1;
+    background: $primary 25%;
+    color: $primary;
+    text-style: bold;
+    text-wrap: nowrap;
+}
+
 /* ====================================
  * TITLE BAR WIDGET
  * ==================================== */
@@ -1376,4 +1387,403 @@ S3Ranger.compact .object-size-header {
 .progress-container {
     height: auto;
     min-height: 6;
+}
+
+.progress-stats {
+    text-align: center;
+    color: $secondary;
+    width: 100%;
+    height: auto;
+    margin-top: 1;
+}
+
+.progress-cancel-btn {
+    margin-top: 1;
+    background: $surface;
+    border: solid $error;
+    color: $error;
+    min-width: 16;
+    height: 3;
+}
+
+/* ====================================
+ * OBJECT FILTER & PREFIX JUMP BAR
+ * ==================================== */
+#object-filter-bar {
+    dock: top;
+    height: 3;
+    width: 100%;
+    background: $background;
+    border-bottom: solid $primary 50%;
+    display: none;
+    align: left middle;
+}
+
+#object-filter-input {
+    width: 1fr;
+    background: $background;
+    border: solid $primary 50%;
+    color: $foreground;
+}
+
+#object-filter-input:focus {
+    border: solid $primary;
+}
+
+#object-filter-input > .input--placeholder {
+    color: $foreground 60%;
+    text-style: italic;
+}
+
+#object-filter-status {
+    width: auto;
+    min-width: 10;
+    padding: 0 1;
+    color: $secondary;
+    content-align: right middle;
+}
+
+/* ====================================
+ * COPY URL, OBJECT INFO & SWITCHER MODALS
+ * ==================================== */
+CopyUrlModal,
+ObjectInfoModal,
+SwitcherModal {
+    align: center middle;
+    background: #000000 70%;
+}
+
+#copy-url-dialog,
+#switcher-dialog {
+    width: 96;
+    max-width: 100%;
+    height: auto;
+    max-height: 100%;
+    background: $background;
+    border: solid $primary;
+    overflow-y: auto;
+}
+
+#object-info-dialog {
+    width: 96;
+    max-width: 100%;
+    height: 90%;
+    max-height: 100%;
+    background: $background;
+    border: solid $primary;
+}
+
+#copy-url-header,
+#object-info-header,
+#switcher-header {
+    height: auto;
+    width: 100%;
+    background: $surface;
+    border-bottom: solid $primary 50%;
+    padding: 1;
+}
+
+#copy-url-content,
+#switcher-content {
+    padding: 1 2;
+    height: auto;
+    width: 100%;
+}
+
+#object-info-content {
+    height: 1fr;
+    padding: 1 2;
+    overflow-y: auto;
+}
+
+#info-status {
+    height: auto;
+    width: 100%;
+    padding: 0 2;
+    color: $secondary;
+    background: $surface;
+}
+
+/* Compact 1-line URL rows & presigned preview */
+.url-row {
+    layout: horizontal;
+    width: 100%;
+    height: 1;
+    align: left middle;
+    margin-top: 1;
+}
+
+.url-value {
+    width: 1fr;
+    height: 1;
+    background: $surface;
+    color: $foreground;
+    padding: 0 1;
+    margin-right: 1;
+    text-wrap: nowrap;
+    overflow-x: auto;
+}
+
+#presigned-expiry-select {
+    width: 24;
+    margin-right: 1;
+}
+
+#presigned-url-field {
+    width: 100%;
+    height: auto;
+    max-height: 3;
+    margin-top: 1;
+    padding: 0 1;
+    background: $surface;
+    color: $foreground 75%;
+    text-wrap: wrap;
+}
+
+/* Compact inputs, selects & readable placeholders */
+#object-info-dialog Input,
+#switcher-dialog Input {
+    height: 1;
+    border: none;
+    background: $surface;
+    color: $foreground;
+    padding: 0 1;
+}
+
+#object-info-dialog Input:focus,
+#switcher-dialog Input:focus {
+    background: $primary 30%;
+    color: $foreground;
+}
+
+#object-info-dialog Input > .input--placeholder,
+#switcher-dialog Input > .input--placeholder {
+    color: $foreground 60%;
+    text-style: italic;
+}
+
+#copy-url-dialog Select,
+#switcher-dialog Select {
+    height: 1;
+    background: $surface;
+    color: $foreground;
+}
+
+#copy-url-dialog Select:focus > SelectCurrent,
+#switcher-dialog Select:focus > SelectCurrent {
+    background: $primary 30%;
+    color: $foreground;
+}
+
+/* Inline metadata & tag rows */
+.info-inline-row {
+    layout: horizontal;
+    height: 1;
+    width: 100%;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+.info-action-row {
+    layout: horizontal;
+    height: 1;
+    width: 100%;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+.info-action-row Button {
+    margin-left: 0;
+}
+
+.info-kv-list {
+    width: 100%;
+    height: auto;
+    color: $foreground 80%;
+    margin-bottom: 1;
+}
+
+.info-field-label {
+    width: 16;
+    height: 1;
+    color: $foreground;
+}
+
+.info-inline-row Input {
+    width: 1fr;
+    margin-right: 1;
+}
+
+/* Compact, non-overlapping buttons with high-contrast focus */
+#copy-url-dialog Button,
+#object-info-dialog Button,
+#switcher-dialog Button {
+    height: 1;
+    min-width: 6;
+    width: auto;
+    border: none;
+    padding: 0 2;
+    margin-left: 1;
+    background: $surface;
+    color: $foreground;
+}
+
+#copy-url-dialog Button:focus,
+#copy-url-dialog Button:hover,
+#object-info-dialog Button:focus,
+#object-info-dialog Button:hover,
+#switcher-dialog Button:focus,
+#switcher-dialog Button:hover {
+    background: $primary;
+    color: $background;
+    text-style: bold;
+}
+
+#copy-url-dialog Button.primary,
+#object-info-dialog Button.primary,
+#switcher-dialog Button.primary {
+    background: $success;
+    color: $background;
+    text-style: bold;
+}
+
+#copy-url-dialog Button.primary:focus,
+#copy-url-dialog Button.primary:hover,
+#object-info-dialog Button.primary:focus,
+#object-info-dialog Button.primary:hover,
+#switcher-dialog Button.primary:focus,
+#switcher-dialog Button.primary:hover {
+    background: $accent;
+    color: $background;
+    text-style: bold underline;
+}
+
+#object-info-dialog Button.danger {
+    color: $error;
+}
+
+#object-info-dialog Button.danger:focus,
+#object-info-dialog Button.danger:hover {
+    background: $error;
+    color: $background;
+    text-style: bold;
+}
+
+#copy-url-footer,
+#object-info-footer,
+#switcher-footer {
+    height: auto;
+    min-height: 4;
+    width: 100%;
+    background: $surface;
+    border-top: solid $primary 50%;
+    padding: 1;
+    layout: horizontal;
+    content-align: left middle;
+}
+
+/* ====================================
+ * ACTIONS POPUP MODAL STYLES
+ * ==================================== */
+
+ActionsModal {
+    align: center middle;
+    background: #000000 70%;
+}
+
+#actions-dialog {
+    width: 66;
+    max-width: 92%;
+    height: auto;
+    max-height: 80%;
+    background: $background;
+    border: solid $primary;
+}
+
+#actions-header {
+    height: auto;
+    width: 100%;
+    background: $surface;
+    border-bottom: solid $primary 50%;
+    padding: 1;
+}
+
+#actions-list {
+    height: auto;
+    max-height: 14;
+    width: 100%;
+    background: $background;
+    padding: 1 0;
+    scrollbar-background: $background;
+    scrollbar-color: $primary 50%;
+    scrollbar-color-hover: $primary;
+    scrollbar-size: 1 1;
+}
+
+ActionMenuItem {
+    height: 1;
+    padding: 0 2;
+    background: $background;
+    border-left: solid transparent;
+}
+
+ActionMenuItem:hover {
+    background: $surface;
+}
+
+.action-item-row {
+    layout: horizontal;
+    width: 100%;
+    height: 1;
+    align: left middle;
+}
+
+.action-item-key {
+    width: 7;
+    height: 1;
+    color: $primary;
+    text-style: bold;
+}
+
+.action-item-label {
+    width: 13;
+    height: 1;
+    color: $foreground;
+    text-style: bold;
+}
+
+.action-item-desc {
+    width: 1fr;
+    height: 1;
+    color: $foreground 70%;
+    text-wrap: nowrap;
+}
+
+.action-item-key.danger,
+.action-item-label.danger {
+    color: $error;
+}
+
+#actions-list > ActionMenuItem.-highlight,
+#actions-list > ActionMenuItem.-active,
+#actions-list > ActionMenuItem:focus,
+#actions-list > ActionMenuItem.-cursor {
+    background: $accent;
+    color: $background;
+    border-left: solid $accent;
+}
+
+#actions-list > ActionMenuItem.-highlight .action-item-key,
+#actions-list > ActionMenuItem.-highlight .action-item-label,
+#actions-list > ActionMenuItem.-highlight .action-item-desc,
+#actions-list > ActionMenuItem.-active .action-item-key,
+#actions-list > ActionMenuItem.-active .action-item-label,
+#actions-list > ActionMenuItem.-active .action-item-desc,
+#actions-list > ActionMenuItem:focus .action-item-key,
+#actions-list > ActionMenuItem:focus .action-item-label,
+#actions-list > ActionMenuItem:focus .action-item-desc,
+#actions-list > ActionMenuItem.-cursor .action-item-key,
+#actions-list > ActionMenuItem.-cursor .action-item-label,
+#actions-list > ActionMenuItem.-cursor .action-item-desc {
+    color: $background;
 }

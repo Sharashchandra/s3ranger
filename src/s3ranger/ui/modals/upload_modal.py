@@ -13,6 +13,7 @@ from textual.widgets import Button, Input, Label, Static
 from textual_fspicker import FileOpen, SelectDirectory
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
 from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
 
@@ -45,12 +46,13 @@ class UploadModal(ModalScreen[bool]):
         super().__init__()
         self.s3_path = s3_path
         self.is_folder = is_folder
+        self._active_transfer: TransferProgress | None = None
 
     def compose(self) -> ComposeResult:
         """Compose the modal layout."""
         with Container(id="upload-dialog"):
             # Progress widget (hidden by default)
-            yield ProgressWidget(text="Uploading...", id="progress-indicator")
+            yield ProgressWidget(text="Uploading...", cancellable=True, id="progress-indicator")
 
             # Dialog header
             with Container(id="upload-dialog-header"):
@@ -166,8 +168,24 @@ class UploadModal(ModalScreen[bool]):
             upload_btn.disabled = not event.value.strip()
 
     def action_cancel(self) -> None:
-        """Cancel the upload operation."""
+        """Cancel the upload operation (abort active transfer if in progress)."""
+        if self.is_uploading and self._active_transfer is not None:
+            self._active_transfer.cancel()
+            try:
+                self.query_one("#progress-indicator", ProgressWidget).set_text("Cancelling...")
+            except Exception:
+                pass
+            return
         self.dismiss(False)
+
+    def on_progress_widget_cancel_requested(self, _message: ProgressWidget.CancelRequested) -> None:
+        self.action_cancel()
+
+    def _on_transfer_progress(self, snapshot: TransferSnapshot) -> None:
+        try:
+            self.query_one("#progress-indicator", ProgressWidget).update_determinate(snapshot)
+        except Exception:
+            pass
 
     def action_upload(self) -> None:
         """Start the upload operation."""
@@ -188,30 +206,47 @@ class UploadModal(ModalScreen[bool]):
             return
 
         # Start loading and perform upload asynchronously
+        app = self.app
+        transfer = TransferProgress(
+            label="Uploading...",
+            on_update=lambda snap: dispatch_to_ui(app, lambda s=snap: self._on_transfer_progress(s)),
+        )
+        self._active_transfer = transfer
+        try:
+            self.query_one("#progress-indicator", ProgressWidget).reset_indeterminate("Uploading...")
+        except Exception:
+            pass
         self.is_uploading = True
 
         # Use threading to upload asynchronously
-        app = self.app
-        thread = threading.Thread(target=self._upload_async, args=(source, app), daemon=True)
+        thread = threading.Thread(target=self._upload_async, args=(source, app, transfer), daemon=True)
         thread.start()
 
-    def _upload_async(self, source: str, app=None) -> None:
+    def _upload_async(
+        self,
+        source: str,
+        app=None,
+        transfer: TransferProgress | None = None,
+    ) -> None:
         """Asynchronously perform the upload operation."""
         target_app = app or self.app
         try:
             source_path = Path(source)
+            kwargs = {"progress": transfer} if transfer is not None else {}
 
             # Perform the upload
             if source_path.is_dir():
-                S3.upload_directory(local_dir_path=source, s3_uri=self.s3_path)
+                S3.upload_directory(local_dir_path=source, s3_uri=self.s3_path, **kwargs)
                 message = f"Directory uploaded from {source}"
             else:
-                S3.upload_file(local_file_path=source, s3_uri=self.s3_path)
+                S3.upload_file(local_file_path=source, s3_uri=self.s3_path, **kwargs)
                 message = f"File uploaded from {source}"
 
             # Update state on the main thread
             dispatch_to_ui(target_app, lambda: self._on_upload_success(message))
 
+        except TransferCancelledError:
+            dispatch_to_ui(target_app, self._on_upload_cancelled)
         except Exception as e:
             # Handle upload errors gracefully - capture exception in closure
             error = e
@@ -219,12 +254,20 @@ class UploadModal(ModalScreen[bool]):
 
     def _on_upload_success(self, message: str) -> None:
         """Handle successful upload completion."""
+        self._active_transfer = None
         self.is_uploading = False
         self.notify(message, severity="information")
         self.dismiss(True)
 
+    def _on_upload_cancelled(self) -> None:
+        """Handle user-cancelled upload."""
+        self._active_transfer = None
+        self.is_uploading = False
+        self.notify("Upload cancelled", severity="warning")
+
     def _on_upload_error(self, error: Exception) -> None:
         """Handle upload error."""
+        self._active_transfer = None
         self.is_uploading = False
         self.notify(f"Upload failed: {str(error)}", severity="error")
 

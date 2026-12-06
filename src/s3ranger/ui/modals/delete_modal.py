@@ -9,6 +9,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress
 from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
 
@@ -36,12 +37,13 @@ class DeleteModal(ModalScreen[bool]):
         super().__init__()
         self.s3_path = s3_path
         self.is_folder = is_folder
+        self._active_transfer: TransferProgress | None = None
 
     def compose(self) -> ComposeResult:
         """Compose the modal layout."""
         with Container(id="delete-dialog"):
             # Progress widget (hidden by default)
-            yield ProgressWidget(text="Deleting...", id="progress-indicator")
+            yield ProgressWidget(text="Deleting...", cancellable=True, id="progress-indicator")
 
             # Dialog header
             with Container(id="delete-dialog-header"):
@@ -117,8 +119,18 @@ class DeleteModal(ModalScreen[bool]):
             self.action_delete()
 
     def action_cancel(self) -> None:
-        """Cancel the delete operation."""
+        """Cancel the delete operation (abort active directory delete if in progress)."""
+        if self.is_deleting and self._active_transfer is not None:
+            self._active_transfer.cancel()
+            try:
+                self.query_one("#progress-indicator", ProgressWidget).set_text("Cancelling...")
+            except Exception:
+                pass
+            return
         self.dismiss(False)
+
+    def on_progress_widget_cancel_requested(self, _message: ProgressWidget.CancelRequested) -> None:
+        self.action_cancel()
 
     def action_delete(self) -> None:
         """Start the delete operation."""
@@ -127,20 +139,23 @@ class DeleteModal(ModalScreen[bool]):
             return
 
         # Start loading and perform delete asynchronously
+        transfer = TransferProgress(label="Deleting...")
+        self._active_transfer = transfer
         self.is_deleting = True
 
         # Use threading to delete asynchronously
         app = self.app
-        thread = threading.Thread(target=self._delete_async, args=(app,), daemon=True)
+        thread = threading.Thread(target=self._delete_async, args=(app, transfer), daemon=True)
         thread.start()
 
-    def _delete_async(self, app=None) -> None:
+    def _delete_async(self, app=None, transfer: TransferProgress | None = None) -> None:
         """Asynchronously perform the delete operation."""
         target_app = app or self.app
         try:
             # Perform the delete
             if self.is_folder:
-                S3.delete_directory(s3_uri=self.s3_path)
+                kwargs = {"cancel_event": transfer.cancel_event} if transfer is not None else {}
+                S3.delete_directory(s3_uri=self.s3_path, **kwargs)
                 item_type = "Directory"
             else:
                 S3.delete_file(s3_uri=self.s3_path)
@@ -151,6 +166,8 @@ class DeleteModal(ModalScreen[bool]):
             # Update state on the main thread
             dispatch_to_ui(target_app, lambda: self._on_delete_success(message))
 
+        except TransferCancelledError:
+            dispatch_to_ui(target_app, self._on_delete_cancelled)
         except Exception as e:
             # Handle delete errors gracefully - capture exception in closure
             error = e
@@ -158,11 +175,19 @@ class DeleteModal(ModalScreen[bool]):
 
     def _on_delete_success(self, message: str) -> None:
         """Handle successful delete completion."""
+        self._active_transfer = None
         self.is_deleting = False
         self.notify(message, severity="information")
         self.dismiss(True)
 
+    def _on_delete_cancelled(self) -> None:
+        """Handle user-cancelled delete."""
+        self._active_transfer = None
+        self.is_deleting = False
+        self.notify("Delete cancelled", severity="warning")
+
     def _on_delete_error(self, error: Exception) -> None:
         """Handle delete error."""
+        self._active_transfer = None
         self.is_deleting = False
         self.notify(f"Delete failed: {str(error)}", severity="error")

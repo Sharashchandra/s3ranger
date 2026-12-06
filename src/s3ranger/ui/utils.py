@@ -1,6 +1,9 @@
 from collections import namedtuple
 import configparser
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import threading
 from urllib.parse import urlparse
 
@@ -70,6 +73,61 @@ def extract_identifier_from_id(item_id: str, prefix: str) -> str | None:
     if item_id and item_id.startswith(prefix):
         return item_id[len(prefix) :]
     return
+
+
+def format_duration(seconds: float | None) -> str:
+    """Format a duration in seconds as MM:SS or Hh MMm."""
+    if seconds is None or seconds < 0:
+        return "--:--"
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def format_transfer_stats(
+    bytes_transferred: int,
+    total_bytes: int,
+    speed_bps: float,
+    eta_seconds: float | None,
+) -> str:
+    """Format byte-level transfer progress, throughput, and ETA."""
+    done_str = format_file_size(bytes_transferred)
+    total_str = format_file_size(total_bytes)
+    speed_str = f"{format_file_size(int(speed_bps))}/s" if speed_bps > 0 else "-- B/s"
+    eta_str = format_duration(eta_seconds)
+    return f"{done_str} / {total_str} · {speed_str} · ETA {eta_str}"
+
+
+def copy_text_to_clipboard(app, text: str) -> None:
+    """Copy text via Textual OSC 52 and native OS clipboard when available."""
+    if app is not None:
+        try:
+            app.copy_to_clipboard(text)
+        except Exception:
+            pass
+
+    commands: list[list[str]]
+    if sys.platform == "darwin":
+        commands = [["pbcopy"]]
+    elif sys.platform.startswith("win"):
+        commands = [["clip"]]
+    else:
+        commands = [
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+        ]
+
+    for cmd in commands:
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text, text=True, check=True, timeout=2)
+                return
+            except Exception:
+                continue
 
 
 def format_file_size(size: int) -> str:
