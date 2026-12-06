@@ -1,7 +1,7 @@
 """Read-only object preview with literal, case-insensitive search."""
 
 import asyncio
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 import re
 
 from rich.cells import cell_len
@@ -60,11 +60,8 @@ class PreviewModal(ModalScreen[None]):
         self.key = key
         self.match: tuple[int, int] | None = None
         self._text: str = ""
+        self._text_lower: str = ""
         self._line_starts: list[int] = [0]
-        self._cached_query: str | None = None
-        self._cached_matches: list[tuple[int, int]] = []
-        self._cached_match_starts: list[int] = []
-        self._cached_match_ends: list[int] = []
 
     def compose(self) -> ComposeResult:
         with Container(id="preview-dialog"):
@@ -94,45 +91,73 @@ class PreviewModal(ModalScreen[None]):
         self.query_one(TextArea).focus()
         self.load_preview()
 
-    def _index_text(self, text: str) -> None:
+    @staticmethod
+    def _build_line_starts(text: str) -> list[int]:
         """Index line start offsets once for O(log L) offset-to-location lookups."""
-        self._text = text
         starts = [0]
         pos = text.find("\n")
         while pos != -1:
             starts.append(pos + 1)
             pos = text.find("\n", pos + 1)
-        self._line_starts = starts
-        self._cached_query = None
-        self._cached_matches = []
-        self._cached_match_starts = []
-        self._cached_match_ends = []
+        return starts
 
     def _offset_to_location(self, offset: int) -> tuple[int, int]:
         row = bisect_right(self._line_starts, offset) - 1
         return row, offset - self._line_starts[row]
 
-    def _get_matches(self, query: str) -> list[tuple[int, int]]:
-        if self._cached_query != query:
-            pattern = re.compile(re.escape(query), re.IGNORECASE)
-            spans = [m.span() for m in pattern.finditer(self._text)]
-            self._cached_query = query
-            self._cached_matches = spans
-            self._cached_match_starts = [span[0] for span in spans]
-            self._cached_match_ends = [span[1] for span in spans]
-        return self._cached_matches
+    def _find_span(self, query: str, *, previous: bool) -> tuple[int, int] | None:
+        """Find the next or previous case-insensitive literal match in O(1) memory."""
+        needle = query.lower()
+        nlen = len(needle)
+        if not needle or len(self._text_lower) != len(self._text):
+            return self._find_span_regex(query, previous=previous)
+
+        if previous:
+            limit = self.match[0] if self.match else len(self._text_lower)
+            idx = self._text_lower.rfind(needle, 0, limit)
+            if idx == -1:
+                idx = self._text_lower.rfind(needle)
+        else:
+            start = self.match[1] if self.match else 0
+            idx = self._text_lower.find(needle, start)
+            if idx == -1:
+                idx = self._text_lower.find(needle)
+        if idx == -1:
+            return None
+        return idx, idx + nlen
+
+    def _find_span_regex(self, query: str, *, previous: bool) -> tuple[int, int] | None:
+        """Fallback for rare Unicode characters whose lowercase changes string length."""
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        matches = [m.span() for m in pattern.finditer(self._text)]
+        if not matches:
+            return None
+        if previous:
+            end = self.match[0] if self.match else len(self._text)
+            for span in reversed(matches):
+                if span[1] <= end:
+                    return span
+            return matches[-1]
+        start = self.match[1] if self.match else 0
+        for span in matches:
+            if span[0] >= start:
+                return span
+        return matches[0]
 
     @work(exclusive=True)
     async def load_preview(self) -> None:
         try:
 
-            def fetch() -> tuple[str, str]:
-                return preview_text(
+            def fetch() -> tuple[str, str, str, list[int]]:
+                text, mode = preview_text(
                     S3.read_preview(bucket_name=self.bucket, key=self.key)
                 )
+                return text, mode, text.lower(), self._build_line_starts(text)
 
-            text, mode = await asyncio.to_thread(fetch)
-            self._index_text(text)
+            text, mode, text_lower, line_starts = await asyncio.to_thread(fetch)
+            self._text = text
+            self._text_lower = text_lower
+            self._line_starts = line_starts
             self.query_one(TextArea).load_text(text)
             self.query_one("#preview-status", Static).update(
                 f"{mode}" + (" · Empty file" if not text else "")
@@ -169,20 +194,11 @@ class PreviewModal(ModalScreen[None]):
         if not query:
             return
         area = self.query_one(TextArea)
-        matches = self._get_matches(query)
+        span = self._find_span(query, previous=previous)
         status = self.query_one("#preview-status", Static)
-        if not matches:
+        if span is None:
             status.update("No matches")
             return
-
-        if previous:
-            end = self.match[0] if self.match else len(self._text)
-            idx = bisect_right(self._cached_match_ends, end) - 1
-            span = matches[idx] if idx >= 0 else matches[-1]
-        else:
-            start = self.match[1] if self.match else 0
-            idx = bisect_left(self._cached_match_starts, start)
-            span = matches[idx] if idx < len(matches) else matches[0]
 
         self.match = span
         area.selection = Selection(

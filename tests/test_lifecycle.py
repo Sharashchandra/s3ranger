@@ -213,7 +213,7 @@ async def test_folder_only_listing_and_sort_ignored_keys(monkeypatch):
         await pilot.pause()
         destination = await open_bucket(pilot, "beta")
         assert all(o["is_folder"] for o in destination.objects)
-        assert len(destination.query_one(ListView).children) == 1
+        assert len(destination.query_one(ListView)) == 1
         await pilot.press("escape")
 
 
@@ -314,6 +314,5 @@ async def test_bucket_and_object_instances_do_not_share_selections(monkeypatch):
         objects.set_bucket("beta")
         await wait_until(pilot, lambda: not objects.is_loading)
         assert not objects.has_selection()
-        assert all(
-            not item.is_selected for item in objects.query_one(ListView).children
-        )
+        assert not objects._selected_keys
+        assert not objects.query_one(ListView)._selected_keys

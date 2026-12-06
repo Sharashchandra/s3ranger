@@ -3,9 +3,8 @@
 import os
 from dataclasses import dataclass
 from pathlib import Path
+import tomllib
 from typing import Optional
-
-import toml
 
 ALLOWED_THEMES = ["Github Dark", "Dracula", "Solarized", "Sepia"]
 COMMON_AWS_REGIONS = (
@@ -57,8 +56,8 @@ def load_config(config_file_path: Optional[str] = None) -> S3Config:
         return S3Config()
 
     try:
-        with open(config_path, "r") as f:
-            config_data = toml.load(f)
+        with open(config_path, "rb") as f:
+            config_data = tomllib.load(f)
 
         # Extract only the fields that belong to S3Config
         valid_fields = {field.name for field in S3Config.__dataclass_fields__.values()}
@@ -100,8 +99,8 @@ def save_config_updates(
     existing: dict = {}
     if config_path.exists():
         try:
-            with open(config_path, "r") as f:
-                existing = toml.load(f)
+            with open(config_path, "rb") as f:
+                existing = tomllib.load(f)
         except Exception:
             existing = {}
 
@@ -118,6 +117,8 @@ def save_config_updates(
     # Validate merged valid fields before writing
     S3Config(**{k: v for k, v in merged.items() if k in valid_fields})
     config_path.parent.mkdir(parents=True, exist_ok=True)
+    import toml
+
     with open(config_path, "w") as f:
         toml.dump(merged, f)
     return config_path

@@ -43,6 +43,9 @@ class RenameModal(ModalScreen[bool]):
         self.s3_path = s3_path
         self.is_folder = is_folder
         self.current_objects = current_objects or []
+        self._existing_keys: frozenset[str] = frozenset(
+            obj.get("key", "") for obj in self.current_objects
+        )
         self._active_transfer: TransferProgress | None = None
 
     def compose(self) -> ComposeResult:
@@ -143,11 +146,9 @@ class RenameModal(ModalScreen[bool]):
         if not new_name.strip():
             return False, "Name cannot be empty"
 
-        # Check for name conflicts with existing objects
-        for obj in self.current_objects:
-            obj_name = obj.get("key", "")
-            if obj_name == new_name:
-                return False, f"An item with name '{new_name}' already exists"
+        # O(1) conflict check against existing objects
+        if new_name in self._existing_keys:
+            return False, f"An item with name '{new_name}' already exists"
 
         return True, ""
 

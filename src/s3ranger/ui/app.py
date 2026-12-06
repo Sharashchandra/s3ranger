@@ -63,14 +63,25 @@ class S3Ranger(App):
         self.download_directory = download_directory
         self.download_directory_warning = download_directory_warning
 
-        # Set the endpoint URL, region, profile, and credentials globally for the S3 class
-        S3.set_endpoint_url(endpoint_url)
-        S3.set_region_name(region_name)
-        S3.set_profile_name(profile_name)
-        S3.set_credentials(aws_access_key_id, aws_secret_access_key, aws_session_token)
+        # Set the endpoint URL, region, profile, and credentials atomically for the S3 class
+        S3.configure(
+            endpoint_url=endpoint_url,
+            region_name=region_name,
+            profile_name=profile_name,
+            aws_access_key_id=aws_access_key_id,
+            aws_secret_access_key=aws_secret_access_key,
+            aws_session_token=aws_session_token,
+        )
 
     def on_resize(self, event: events.Resize) -> None:
-        self.set_class(event.size.width < 100, "compact")
+        was_compact = self.has_class("compact")
+        is_compact = event.size.width < 100
+        self.set_class(is_compact, "compact")
+        if was_compact != is_compact and self.is_mounted:
+            from s3ranger.ui.widgets.virtual_list import VirtualListView
+
+            for view in self.screen.query(VirtualListView):
+                view.notify_compact_changed()
 
     def register_custom_themes(self) -> None:
         # Import all themes
@@ -150,19 +161,26 @@ class S3Ranger(App):
             self.theme = theme
 
         connection_changed = update_profile or update_region or update_endpoint
+        configure_kwargs: dict[str, object] = {}
         if update_profile:
             self.profile_name = profile_name
             self.aws_access_key_id = None
             self.aws_secret_access_key = None
             self.aws_session_token = None
-            S3.set_credentials(None, None, None)
-            S3.set_profile_name(profile_name)
+            configure_kwargs.update(
+                aws_access_key_id=None,
+                aws_secret_access_key=None,
+                aws_session_token=None,
+                profile_name=profile_name,
+            )
         if update_region:
             self.region_name = region_name
-            S3.set_region_name(region_name)
+            configure_kwargs["region_name"] = region_name
         if update_endpoint:
             self.endpoint_url = endpoint_url
-            S3.set_endpoint_url(endpoint_url)
+            configure_kwargs["endpoint_url"] = endpoint_url
+        if configure_kwargs:
+            S3.configure(**configure_kwargs)
 
         if save_to_config:
             updates: dict[str, object] = {}
