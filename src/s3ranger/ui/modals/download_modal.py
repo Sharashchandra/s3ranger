@@ -13,6 +13,7 @@ from textual_fspicker import SelectDirectory
 
 from s3ranger.gateways.s3 import S3
 from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
 
 
@@ -189,11 +190,13 @@ class DownloadModal(ModalScreen[bool]):
         self.is_downloading = True
 
         # Use threading to download asynchronously
-        thread = threading.Thread(target=self._download_async, args=(destination,), daemon=True)
+        app = self.app
+        thread = threading.Thread(target=self._download_async, args=(destination, app), daemon=True)
         thread.start()
 
-    def _download_async(self, destination: str) -> None:
+    def _download_async(self, destination: str, app=None) -> None:
         """Asynchronously perform the download operation."""
+        target_app = app or self.app
         try:
             # Perform the download
             if self.is_folder:
@@ -203,13 +206,13 @@ class DownloadModal(ModalScreen[bool]):
                 S3.download_file(s3_uri=self.s3_path, local_dir_path=destination)
                 message = f"File downloaded to {destination}"
 
-            # Update state on the main thread using call_later
-            self.app.call_later(lambda: self._on_download_success(message))
+            # Update state on the main thread
+            dispatch_to_ui(target_app, lambda: self._on_download_success(message))
 
         except Exception as e:
             # Handle download errors gracefully - capture exception in closure
             error = e
-            self.app.call_later(lambda: self._on_download_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_download_error(error))
 
     def _on_download_success(self, message: str) -> None:
         """Handle successful download completion."""

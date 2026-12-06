@@ -1,6 +1,7 @@
 """Read-only object preview with literal, case-insensitive search."""
 
 import asyncio
+from bisect import bisect_left, bisect_right
 import re
 
 from rich.cells import cell_len
@@ -14,6 +15,8 @@ from textual.widgets.text_area import Selection
 
 from s3ranger.gateways.s3 import S3
 
+_BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
 
 def preview_text(data: bytes) -> tuple[str, str]:
     """Decode Unicode text, rejecting binary content."""
@@ -22,7 +25,7 @@ def preview_text(data: bytes) -> tuple[str, str]:
             "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
         )
         text = data.decode(encoding)
-        if any(ord(char) < 32 and char not in "\n\r\t" for char in text):
+        if _BINARY_CONTROL_RE.search(text) is not None:
             raise ValueError("Binary control characters")
         return text.replace("\r\n", "\n").replace("\r", "\n"), "Text"
     except (UnicodeError, ValueError) as error:
@@ -56,6 +59,12 @@ class PreviewModal(ModalScreen[None]):
         self.bucket = bucket
         self.key = key
         self.match: tuple[int, int] | None = None
+        self._text: str = ""
+        self._line_starts: list[int] = [0]
+        self._cached_query: str | None = None
+        self._cached_matches: list[tuple[int, int]] = []
+        self._cached_match_starts: list[int] = []
+        self._cached_match_ends: list[int] = []
 
     def compose(self) -> ComposeResult:
         with Container(id="preview-dialog"):
@@ -85,6 +94,34 @@ class PreviewModal(ModalScreen[None]):
         self.query_one(TextArea).focus()
         self.load_preview()
 
+    def _index_text(self, text: str) -> None:
+        """Index line start offsets once for O(log L) offset-to-location lookups."""
+        self._text = text
+        starts = [0]
+        pos = text.find("\n")
+        while pos != -1:
+            starts.append(pos + 1)
+            pos = text.find("\n", pos + 1)
+        self._line_starts = starts
+        self._cached_query = None
+        self._cached_matches = []
+        self._cached_match_starts = []
+        self._cached_match_ends = []
+
+    def _offset_to_location(self, offset: int) -> tuple[int, int]:
+        row = bisect_right(self._line_starts, offset) - 1
+        return row, offset - self._line_starts[row]
+
+    def _get_matches(self, query: str) -> list[tuple[int, int]]:
+        if self._cached_query != query:
+            pattern = re.compile(re.escape(query), re.IGNORECASE)
+            spans = [m.span() for m in pattern.finditer(self._text)]
+            self._cached_query = query
+            self._cached_matches = spans
+            self._cached_match_starts = [span[0] for span in spans]
+            self._cached_match_ends = [span[1] for span in spans]
+        return self._cached_matches
+
     @work(exclusive=True)
     async def load_preview(self) -> None:
         try:
@@ -95,6 +132,7 @@ class PreviewModal(ModalScreen[None]):
                 )
 
             text, mode = await asyncio.to_thread(fetch)
+            self._index_text(text)
             self.query_one(TextArea).load_text(text)
             self.query_one("#preview-status", Static).update(
                 f"{mode}" + (" · Empty file" if not text else "")
@@ -131,31 +169,27 @@ class PreviewModal(ModalScreen[None]):
         if not query:
             return
         area = self.query_one(TextArea)
-        text = area.text
-        pattern = re.compile(re.escape(query), re.IGNORECASE)
-        if previous:
-            end = self.match[0] if self.match else len(text)
-            match = None
-            for candidate in pattern.finditer(text, 0, end):
-                match = candidate
-            if match is None:
-                for candidate in pattern.finditer(text):
-                    match = candidate
-        else:
-            start = self.match[1] if self.match else 0
-            match = pattern.search(text, start) or pattern.search(text)
+        matches = self._get_matches(query)
         status = self.query_one("#preview-status", Static)
-        if match is None:
+        if not matches:
             status.update("No matches")
             return
-        self.match = match.span()
 
-        def location(offset: int) -> tuple[int, int]:
-            return text.count("\n", 0, offset), offset - text.rfind("\n", 0, offset) - 1
+        if previous:
+            end = self.match[0] if self.match else len(self._text)
+            idx = bisect_right(self._cached_match_ends, end) - 1
+            span = matches[idx] if idx >= 0 else matches[-1]
+        else:
+            start = self.match[1] if self.match else 0
+            idx = bisect_left(self._cached_match_starts, start)
+            span = matches[idx] if idx < len(matches) else matches[0]
 
-        area.selection = Selection(location(match.start()), location(match.end()))
+        self.match = span
+        area.selection = Selection(
+            self._offset_to_location(span[0]), self._offset_to_location(span[1])
+        )
         row, column = area.selection.start
         prefix = area.document.get_line(row)[:column].expandtabs(area.indent_width)
         area.scroll_to(x=cell_len(prefix), y=row, animate=False)
         area.focus()
-        status.update(f"Match on line {area.selection.start[0] + 1} · Search wraps")
+        status.update(f"Match on line {row + 1} · Search wraps")

@@ -9,6 +9,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
 
 
@@ -129,11 +130,13 @@ class DeleteModal(ModalScreen[bool]):
         self.is_deleting = True
 
         # Use threading to delete asynchronously
-        thread = threading.Thread(target=self._delete_async, daemon=True)
+        app = self.app
+        thread = threading.Thread(target=self._delete_async, args=(app,), daemon=True)
         thread.start()
 
-    def _delete_async(self) -> None:
+    def _delete_async(self, app=None) -> None:
         """Asynchronously perform the delete operation."""
+        target_app = app or self.app
         try:
             # Perform the delete
             if self.is_folder:
@@ -145,13 +148,13 @@ class DeleteModal(ModalScreen[bool]):
 
             message = f"{item_type} deleted successfully"
 
-            # Update state on the main thread using call_later
-            self.app.call_later(lambda: self._on_delete_success(message))
+            # Update state on the main thread
+            dispatch_to_ui(target_app, lambda: self._on_delete_success(message))
 
         except Exception as e:
             # Handle delete errors gracefully - capture exception in closure
             error = e
-            self.app.call_later(lambda: self._on_delete_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_delete_error(error))
 
     def _on_delete_success(self, message: str) -> None:
         """Handle successful delete completion."""

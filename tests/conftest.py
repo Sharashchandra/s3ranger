@@ -63,8 +63,10 @@ def isolated_state(monkeypatch, tmp_path):
         "_aws_session_token",
     ):
         monkeypatch.setattr(S3, name, None)
+    S3.reset_client()
 
     yield
+    S3.reset_client()
     # asyncio owns its executor threads; native UI workers and debounce timers
     # must finish before state is restored for the next test.
     workers = [

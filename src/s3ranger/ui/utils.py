@@ -1,5 +1,27 @@
 from collections import namedtuple
+import configparser
+from pathlib import Path
+import threading
 from urllib.parse import urlparse
+
+S3Location = namedtuple("s3_location", ["bucket", "file_key"])
+
+_endpoint_cache_lock = threading.Lock()
+_endpoint_cache_key: tuple[str, str, int, int] | None = None
+_endpoint_cache_value: str | None = None
+
+
+def dispatch_to_ui(app, callback) -> None:
+    """Safely schedule a callback on the Textual UI thread from any thread."""
+    if app is None:
+        return
+    try:
+        if getattr(app, "_thread_id", None) == threading.get_ident():
+            app.call_later(callback)
+        else:
+            app.call_from_thread(callback)
+    except Exception:
+        pass
 
 
 def build_s3_uri(bucket_name: str, object_key: str = "") -> str:
@@ -18,11 +40,8 @@ def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
     Returns:
         Tuple of (bucket_name, object_key)
     """
-    s3_loc_obj = namedtuple("s3_location", ["bucket", "file_key"])
     s3_res = urlparse(s3_uri)
-    s3_loc = s3_loc_obj(s3_res.netloc, s3_uri.partition("://")[2].partition("/")[2])
-
-    return s3_loc
+    return S3Location(s3_res.netloc, s3_uri.partition("://")[2].partition("/")[2])
 
 
 def generate_item_id(prefix: str, identifier: str) -> str:
@@ -157,28 +176,30 @@ def get_current_endpoint_url() -> str | None:
             return endpoint_url
 
         # Otherwise, try to read from ~/.aws/config for the current profile
-        import configparser
-        from pathlib import Path
-
+        global _endpoint_cache_key, _endpoint_cache_value
         aws_config_path = Path.home() / ".aws" / "config"
         if not aws_config_path.exists():
             return
 
+        profile_name = get_current_aws_profile()
+        stat = aws_config_path.stat()
+        cache_key = (profile_name, str(aws_config_path), stat.st_mtime_ns, stat.st_size)
+
+        with _endpoint_cache_lock:
+            if _endpoint_cache_key == cache_key:
+                return _endpoint_cache_value
+
         config = configparser.ConfigParser()
         config.read(aws_config_path)
 
-        # Get current profile name
-        profile_name = get_current_aws_profile()
-
         # AWS config uses "profile <name>" section format, except for "default"
-        if profile_name == "default":
-            section_name = "default"
-        else:
-            section_name = f"profile {profile_name}"
+        section_name = "default" if profile_name == "default" else f"profile {profile_name}"
+        resolved = config[section_name].get("endpoint_url") if section_name in config else None
 
-        if section_name in config:
-            return config[section_name].get("endpoint_url")
+        with _endpoint_cache_lock:
+            _endpoint_cache_key = cache_key
+            _endpoint_cache_value = resolved
 
-        return
+        return resolved
     except Exception:
         return

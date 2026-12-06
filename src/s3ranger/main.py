@@ -14,8 +14,9 @@ import click
 from s3ranger import __version__
 from s3ranger.config import CONFIG_FILE_PATH, load_config, resolve_download_directory
 from s3ranger.credentials import resolve_credentials
-from s3ranger.ui.app import S3Ranger
 from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY
+
+S3Ranger = None
 
 # Constants
 THEME_CHOICES = ["Github Dark", "Dracula", "Solarized", "Sepia"]
@@ -334,8 +335,12 @@ def main(
     except ValueError as e:
         raise click.ClickException(str(e))
 
-    # Create and run the application
-    app = S3Ranger(
+    # Create and run the application (lazy-loaded to keep CLI commands fast)
+    app_cls = S3Ranger
+    if app_cls is None:
+        from s3ranger.ui.app import S3Ranger as app_cls
+
+    app = app_cls(
         endpoint_url=endpoint_url,
         region_name=final_region_name,
         profile_name=resolved_creds.profile_name,

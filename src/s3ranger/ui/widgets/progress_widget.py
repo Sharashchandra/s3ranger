@@ -15,59 +15,59 @@ class ProgressWidget(Widget):
         self.direction = 1
         self.timer = None
         self.progress_text = text
+        self._progress_bar: Static | None = None
+        self._progress_text_widget: Static | None = None
 
     def compose(self) -> ComposeResult:
         """Compose the progress widget."""
+        self._progress_text_widget = Static(self.progress_text, classes="progress-text")
+        self._progress_bar = Static("", id="custom-progress-bar", classes="progress-bar")
         with Vertical(classes="progress-container"):
-            yield Static(self.progress_text, classes="progress-text")
+            yield self._progress_text_widget
             with Horizontal(classes="progress-bar-container"):
-                yield Static("", id="custom-progress-bar", classes="progress-bar")
+                yield self._progress_bar
 
     def on_mount(self) -> None:
         """Start the bouncing animation when mounted."""
-        self.timer = self.set_interval(
-            0.05, self.update_progress
-        )  # Increased speed (was 0.1)
+        self.timer = self.set_interval(0.05, self._on_timer_tick)
+
+    def _on_timer_tick(self) -> None:
+        """Advance the animation only while this widget is visible."""
+        if self.display:
+            self.update_progress()
 
     def set_text(self, text: str) -> None:
         self.progress_text = text
-        self.query_one(".progress-text", Static).update(text)
+        widget = self._progress_text_widget or self.query_one(".progress-text", Static)
+        widget.update(text)
 
     def update_progress(self) -> None:
         """Update the bouncing progress bar."""
-        progress_bar = self.query_one("#custom-progress-bar", Static)
+        progress_bar = self._progress_bar or self.query_one("#custom-progress-bar", Static)
 
-        # Create a simple bouncing bar using characters
-        bar_width = 30  # Width of the progress bar in characters
+        bar_width = 30
         position = int(self.progress_position)
-
-        # Create the bar with a moving segment
-        bar = [" "] * bar_width
         segment_length = 8
 
-        # Fill in the moving segment
+        bar = [" "] * bar_width
         for i in range(segment_length):
             pos = position + i
             if 0 <= pos < bar_width:
                 bar[pos] = "█"
 
-        # Update direction when hitting edges
         if position + segment_length >= bar_width:
             self.direction = -1
         elif position <= 0:
             self.direction = 1
 
-        # Move the position (increased speed)
-        self.progress_position += self.direction * 1.0  # Increased from 0.5 to 1.0
+        self.progress_position += self.direction * 1.0
 
-        # Keep position in bounds
         if self.progress_position < 0:
             self.progress_position = 0
         elif self.progress_position > bar_width - segment_length:
             self.progress_position = bar_width - segment_length
 
-        # Update the display
-        progress_bar.update("".join(bar))
+        progress_bar.update("".join(bar), layout=False)
 
     def on_unmount(self) -> None:
         """Clean up timer when unmounted."""

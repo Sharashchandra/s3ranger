@@ -10,6 +10,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
 
 
@@ -226,13 +227,15 @@ class RenameModal(ModalScreen[bool]):
         self.is_renaming = True
 
         # Use threading to rename asynchronously
+        app = self.app
         thread = threading.Thread(
-            target=self._rename_async, args=(new_name,), daemon=True
+            target=self._rename_async, args=(new_name, app), daemon=True
         )
         thread.start()
 
-    def _rename_async(self, new_name: str) -> None:
+    def _rename_async(self, new_name: str, app=None) -> None:
         """Asynchronously perform the rename operation."""
+        target_app = app or self.app
         try:
             # Extract bucket and current path from S3 URI
             s3_parts = self.s3_path.replace("s3://", "").split("/", 1)
@@ -273,13 +276,13 @@ class RenameModal(ModalScreen[bool]):
 
             message = f"{item_type} renamed successfully to '{new_name}'"
 
-            # Update state on the main thread using call_later
-            self.app.call_later(lambda: self._on_rename_success(message))
+            # Update state on the main thread
+            dispatch_to_ui(target_app, lambda: self._on_rename_success(message))
 
         except Exception as e:
             # Handle rename errors gracefully - capture exception in closure
             error = e
-            self.app.call_later(lambda: self._on_rename_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_rename_error(error))
 
     def _on_rename_success(self, message: str) -> None:
         """Handle successful rename completion."""
