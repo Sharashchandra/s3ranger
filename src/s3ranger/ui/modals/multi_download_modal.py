@@ -11,13 +11,13 @@ from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
-from textual_fspicker import SelectDirectory
 
 from s3ranger.gateways.s3 import S3
 from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
 from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY, MAX_TRANSFER_WORKERS
 from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
+from s3ranger.ui.widgets.virtual_list import VirtualFilesPreview
 
 logger = logging.getLogger(__name__)
 
@@ -76,17 +76,12 @@ class MultiDownloadModal(ModalScreen[bool]):
                 # Files list (scrollable)
                 with Vertical(classes="field-group"):
                     yield Label("Files to Download", classes="field-label")
-                    with VerticalScroll(id="files-list-container", classes="files-list", can_focus=True):
-                        for i, obj in enumerate(self.selected_objects):
-                            file_name = obj.get("key", "Unknown")
-                            file_size = obj.get("size", "")
-                            is_folder = obj.get("is_folder", False)
-                            icon = "📁" if is_folder else "📄"
-                            size_text = f" ({file_size})" if file_size else ""
-                            yield Static(
-                                f"{icon} {file_name}{size_text}",
-                                classes="file-list-item",
-                            )
+                    yield VirtualFilesPreview(
+                        self.selected_objects,
+                        id="files-list-container",
+                        classes="files-list",
+                        can_focus=True,
+                    )
                     yield Label(
                         f"{len(self.s3_paths)} items will be downloaded",
                         classes="field-help",
@@ -351,6 +346,8 @@ class MultiDownloadModal(ModalScreen[bool]):
     @work
     async def action_file_picker(self) -> None:
         """Open file picker to select destination directory."""
+        from textual_fspicker import SelectDirectory
+
         picker = SelectDirectory(location=self.download_directory)
 
         if path := await self.app.push_screen_wait(picker):

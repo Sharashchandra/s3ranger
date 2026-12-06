@@ -1,5 +1,3 @@
-from contextlib import nullcontext
-import threading
 from threading import Timer
 
 from textual.app import ComposeResult
@@ -19,6 +17,7 @@ from s3ranger.ui.constants import (
 )
 from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets.title_bar import TitleBar
+from s3ranger.ui.widgets.virtual_list import VirtualBucketListView
 
 
 class BucketItem(ListItem):
@@ -74,7 +73,7 @@ class BucketList(Static):
             yield Static("Buckets", id="bucket-panel-title")
             yield Input(placeholder="Filter buckets...", id="bucket-filter")
             yield LoadingIndicator(id="bucket-loading")
-            yield ListView(id="bucket-list-view")
+            yield VirtualBucketListView(id="bucket-list-view")
             yield Static("Loading more...", id="bucket-loading-more")
 
     def on_mount(self) -> None:
@@ -86,6 +85,7 @@ class BucketList(Static):
         self._preserve_position_on_update = False
         self._saved_scroll_position = None
         self._load_generation = 0
+        self._inflight_bucket_prefetches: set[str] = set()
 
         try:
             loading_more = self.query_one("#bucket-loading-more", Static)
@@ -94,15 +94,12 @@ class BucketList(Static):
             pass
 
         self._setup_scroll_monitoring()
-        self.call_later(lambda: self.load_buckets(use_cache=True))
+        self.load_buckets(use_cache=True)
 
     def on_unmount(self) -> None:
         if self._filter_debounce_timer is not None:
             self._filter_debounce_timer.cancel()
             self._filter_debounce_timer = None
-
-    def _batch_update(self):
-        return self.app.batch_update() if self.is_mounted else nullcontext()
 
     def _setup_scroll_monitoring(self) -> None:
         """Set up monitoring of scroll position for mouse-based pagination"""
@@ -136,7 +133,7 @@ class BucketList(Static):
 
         try:
             list_view = self.query_one("#bucket-list-view", ListView)
-            total_items = len(list_view.children)
+            total_items = len(list_view)
 
             if total_items == 0:
                 return
@@ -229,15 +226,10 @@ class BucketList(Static):
         self.is_loading = True
         self._is_fetching = True
         app = self.app
-        thread = threading.Thread(
-            target=self._fetch_buckets,
-            args=(None, False, generation, app),
-            daemon=True,
-        )
-        thread.start()
+        S3.submit_background(self._fetch_buckets, None, False, generation, app)
 
     def _load_more_buckets(self) -> None:
-        """Load more buckets (pagination) - triggered by infinite scroll"""
+        """Load more buckets (pagination) - triggered by infinite scroll."""
         if self._is_fetching or not self.has_more_buckets or not self._continuation_token:
             return
 
@@ -247,16 +239,51 @@ class BucketList(Static):
         except Exception:
             self._saved_scroll_position = None
 
+        generation = self._load_generation
+        token = self._continuation_token
+        prefetched = listing_cache.pop_prefetched_bucket_page(token)
+        if prefetched is not None:
+            self._on_buckets_loaded(
+                prefetched["buckets"],
+                prefetched["continuation_token"],
+                True,
+                generation=generation,
+            )
+            return
+
         self.is_loading_more = True
         self._is_fetching = True
-        generation = self._load_generation
         app = self.app
-        thread = threading.Thread(
-            target=self._fetch_buckets,
-            args=(self._continuation_token, True, generation, app),
-            daemon=True,
-        )
-        thread.start()
+        S3.submit_background(self._fetch_buckets, token, True, generation, app)
+
+    def _prefetch_next_buckets_page(self, token: str) -> None:
+        """Warm the next buckets page in the background for 0ms scroll pagination."""
+        if not getattr(self.app, "enable_pagination", True):
+            return
+        if token in self._inflight_bucket_prefetches:
+            return
+        self._inflight_bucket_prefetches.add(token)
+
+        def run_prefetch() -> None:
+            try:
+                response = S3.list_buckets(
+                    max_buckets=BUCKET_LIST_PAGE_SIZE,
+                    continuation_token=token,
+                )
+                transformed = self._transform_bucket_data(response["buckets"])
+                listing_cache.set_prefetched_bucket_page(
+                    token,
+                    {
+                        "buckets": transformed,
+                        "continuation_token": response["continuation_token"],
+                    },
+                )
+            except Exception:
+                pass
+            finally:
+                self._inflight_bucket_prefetches.discard(token)
+
+        S3.submit_background(run_prefetch)
 
     def clear_filter(self) -> None:
         """Clear the current filter"""
@@ -279,7 +306,7 @@ class BucketList(Static):
         """Focus the bucket list view and select first item"""
         try:
             list_view = self.query_one("#bucket-list-view", ListView)
-            if len(list_view.children) > 0:
+            if len(list_view) > 0:
                 list_view.focus()
                 list_view.index = 0
         except Exception:
@@ -361,6 +388,9 @@ class BucketList(Static):
 
         self._update_connection_status(error=False)
 
+        if next_token is not None:
+            self._prefetch_next_buckets_page(next_token)
+
         if self._on_load_complete_callback:
             callback = self._on_load_complete_callback
             self._on_load_complete_callback = None
@@ -392,23 +422,37 @@ class BucketList(Static):
             callback()
 
     def _transform_bucket_data(self, raw_buckets: list[dict]) -> list[dict]:
-        """Transform raw S3 bucket data"""
-        return [
-            {
-                "name": bucket["Name"],
-                "creation_date": bucket["CreationDate"].strftime("%Y-%m-%d"),
-                "region": bucket.get("BucketRegion", "Unknown"),
-            }
-            for bucket in raw_buckets
-        ]
+        """Transform raw S3 bucket data."""
+        result: list[dict] = []
+        for bucket in raw_buckets:
+            name = bucket["Name"]
+            dt = bucket["CreationDate"]
+            creation_date = (
+                f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
+                if hasattr(dt, "year")
+                else dt.strftime("%Y-%m-%d")
+            )
+            result.append(
+                {
+                    "name": name,
+                    "name_lower": name.lower(),
+                    "creation_date": creation_date,
+                    "region": bucket.get("BucketRegion", "Unknown"),
+                }
+            )
+        return result
 
     def _get_filtered_buckets(self) -> list[dict]:
-        """Get buckets filtered by current filter text (local filtering)"""
+        """Get buckets filtered by current filter text (local filtering)."""
         if not self.filter_text:
             return self._all_loaded_buckets.copy()
 
         filter_lower = self.filter_text.lower()
-        return [bucket for bucket in self._all_loaded_buckets if filter_lower in bucket["name"].lower()]
+        return [
+            bucket
+            for bucket in self._all_loaded_buckets
+            if filter_lower in (bucket.get("name_lower") or bucket["name"].lower())
+        ]
 
     def _update_list_display(
         self,
@@ -437,29 +481,10 @@ class BucketList(Static):
             pass
 
     def _populate_list_view(self, buckets: list[dict], preserve_position: bool = False) -> None:
-        """Populate the ListView with bucket items using batch mounting."""
+        """Populate the virtualized ListView with bucket items in O(1) DOM cost."""
         try:
-            list_view = self.query_one("#bucket-list-view", ListView)
-
-            with self._batch_update():
-                if preserve_position:
-                    existing_names = {
-                        child.bucket_name for child in list_view.children if isinstance(child, BucketItem)
-                    }
-                    new_items = [
-                        BucketItem(bucket["name"], bucket["region"])
-                        for bucket in buckets
-                        if bucket["name"] not in existing_names
-                    ]
-                    if new_items:
-                        list_view.extend(new_items)
-                else:
-                    list_view.clear()
-                    if buckets:
-                        list_view.extend(
-                            [BucketItem(bucket["name"], bucket["region"]) for bucket in buckets]
-                        )
-
+            list_view = self.query_one("#bucket-list-view", VirtualBucketListView)
+            list_view.set_items(buckets, preserve_position=preserve_position)
             self._saved_scroll_position = None
         except Exception:
             self._saved_scroll_position = None
@@ -467,13 +492,12 @@ class BucketList(Static):
     def _restore_list_position(self, index: int) -> None:
         """Restore the list view position after a refresh."""
         try:
-            list_view = self.query_one("#bucket-list-view", ListView)
-            if len(list_view.children) > 0:
-                restored_index = min(index, len(list_view.children) - 1)
+            list_view = self.query_one("#bucket-list-view", VirtualBucketListView)
+            if len(list_view) > 0:
+                restored_index = min(index, len(list_view) - 1)
                 list_view.index = restored_index
+                list_view.scroll_row_visible(restored_index)
                 list_view.refresh()
-                if restored_index < len(list_view.children):
-                    list_view.children[restored_index].scroll_visible()
         except Exception:
             pass
 
@@ -490,7 +514,7 @@ class BucketList(Static):
         """Focus the first item in the list"""
         try:
             list_view = self.query_one("#bucket-list-view", ListView)
-            if len(list_view.children) > 0:
+            if len(list_view) > 0:
                 list_view.focus()
                 list_view.index = 0
         except Exception:
@@ -500,7 +524,7 @@ class BucketList(Static):
         """Move focus to first filtered item without selecting"""
         try:
             list_view = self.query_one("#bucket-list-view", ListView)
-            if len(list_view.children) > 0:
+            if len(list_view) > 0:
                 self._prevent_next_selection = True
                 list_view.focus()
                 list_view.index = 0
@@ -564,12 +588,7 @@ class BucketList(Static):
 
         self._is_fetching = True
         app = self.app
-        thread = threading.Thread(
-            target=self._fetch_all_remaining_buckets,
-            args=(self.filter_text, app),
-            daemon=True,
-        )
-        thread.start()
+        S3.submit_background(self._fetch_all_remaining_buckets, self.filter_text, app)
 
     def _fetch_all_remaining_buckets(self, original_filter: str, app=None) -> None:
         """Fetch ALL remaining buckets from server for filtering."""

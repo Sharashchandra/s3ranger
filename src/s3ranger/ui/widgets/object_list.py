@@ -1,6 +1,3 @@
-from contextlib import nullcontext
-import threading
-
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -11,11 +8,9 @@ from textual.widgets import Input, Label, ListItem, ListView, LoadingIndicator, 
 from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import PREVIEW_LIMIT, S3
 from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY, OBJECT_LIST_PAGE_SIZE, SCROLL_THRESHOLD_ITEMS
-from s3ranger.ui.modals.actions_modal import ActionsModal, ObjectAction
-from s3ranger.ui.modals.preview_modal import PreviewModal
 from s3ranger.ui.utils import dispatch_to_ui, format_file_size, format_folder_display_text
 from s3ranger.ui.widgets.breadcrumb import Breadcrumb
-from s3ranger.ui.widgets.sort_overlay import SortOverlay
+from s3ranger.ui.widgets.virtual_list import VirtualObjectListView
 
 # Constants
 PARENT_DIR_KEY = ".."
@@ -248,9 +243,7 @@ class ObjectList(Static):
         self._load_generation = 0
         self._server_search_prefix: str = ""
         self._suppress_bucket_watch: bool = False
-
-    def _batch_update(self):
-        return self.app.batch_update() if self.is_mounted else nullcontext()
+        self._inflight_prefetches: set[tuple[str, str, str]] = set()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Check if an action is allowed based on current selection state."""
@@ -291,7 +284,7 @@ class ObjectList(Static):
                 yield Label("Modified", classes="object-modified-header")
                 yield Label("Size", classes="object-size-header")
             yield LoadingIndicator(id="object-loading")
-            yield ListView(id="object-list")
+            yield VirtualObjectListView(show_checkbox=not self.folders_only, id="object-list")
             yield Static("Loading more...", id="object-loading-more")
 
     def on_mount(self) -> None:
@@ -348,7 +341,7 @@ class ObjectList(Static):
 
         try:
             list_view = self.query_one("#object-list", ListView)
-            total_items = len(list_view.children)
+            total_items = len(list_view)
 
             if total_items == 0:
                 return
@@ -435,7 +428,7 @@ class ObjectList(Static):
         try:
             list_view = self.query_one("#object-list", ListView)
             list_view.focus()
-            if len(list_view.children) > 0:
+            if len(list_view) > 0:
                 list_view.index = 0
                 self.call_after_refresh(self._ensure_focus)
         except Exception:
@@ -445,7 +438,7 @@ class ObjectList(Static):
         """Final focus check to ensure the list view maintains focus."""
         try:
             list_view = self.query_one("#object-list", ListView)
-            if list_view.display and len(list_view.children) > 0:
+            if list_view.display and len(list_view) > 0:
                 if self.app.focused != list_view:
                     list_view.focus()
                 if list_view.index is None:
@@ -473,42 +466,20 @@ class ObjectList(Static):
         preserve_position: bool = False,
         new_items: list[dict] | None = None,
     ) -> None:
-        """Populate the list view with object items using batch mounting."""
+        """Update the virtualized list view in O(1) DOM cost."""
         try:
-            list_view = self.query_one("#object-list", ListView)
-            show_checkbox = not self.folders_only
-
-            with self._batch_update():
-                if preserve_position:
-                    if new_items is not None:
-                        items_to_mount = [ObjectItem(obj, show_checkbox=show_checkbox) for obj in new_items]
-                    else:
-                        existing_keys = {
-                            child.object_key for child in list_view.children if isinstance(child, ObjectItem)
-                        }
-                        items_to_mount = [
-                            ObjectItem(obj, show_checkbox=show_checkbox)
-                            for obj in self.objects
-                            if obj["key"] not in existing_keys
-                        ]
-                    if items_to_mount:
-                        list_view.extend(items_to_mount)
-                else:
-                    existing_children = [
-                        child for child in list_view.children if isinstance(child, ObjectItem)
-                    ]
-                    if existing_children and len(existing_children) == len(self.objects):
-                        # Fast in-place update (e.g. sorting) with zero DOM teardown/mount.
-                        selected_keys = self._selected_keys
-                        for item, obj in zip(existing_children, self.objects):
-                            item.update_object(obj, selected=obj.get("key") in selected_keys)
-                    else:
-                        list_view.clear()
-                        if self.objects:
-                            list_view.extend(
-                                [ObjectItem(obj, show_checkbox=show_checkbox) for obj in self.objects]
-                            )
-
+            list_view = self.query_one("#object-list", VirtualObjectListView)
+            append_only = (
+                new_items
+                if preserve_position and new_items is not None and self.sort_column is None
+                else None
+            )
+            list_view.set_items(
+                self.objects,
+                selected_keys=self._selected_keys,
+                preserve_position=preserve_position,
+                append_only=append_only,
+            )
             self._saved_scroll_position = None
         except Exception:
             self._saved_scroll_position = None
@@ -545,6 +516,8 @@ class ObjectList(Static):
                     False,
                     generation=generation,
                     from_cache=True,
+                    cached_ui_folders=cached.get("ui_folders"),
+                    cached_ui_files=cached.get("ui_files"),
                 )
                 return
         elif force_refresh:
@@ -553,12 +526,9 @@ class ObjectList(Static):
         self._is_fetching = True
         app = self.app
         bucket = self.current_bucket
-        thread = threading.Thread(
-            target=self._fetch_objects,
-            args=(None, False, generation, app, bucket, effective_prefix),
-            daemon=True,
+        S3.submit_background(
+            self._fetch_objects, None, False, generation, app, bucket, effective_prefix
         )
-        thread.start()
 
     def _load_more_objects(self) -> None:
         """Load more objects (pagination) - triggered by infinite scroll."""
@@ -571,18 +541,53 @@ class ObjectList(Static):
         except Exception:
             self._saved_scroll_position = None
 
-        self.is_loading_more = True
-        self._is_fetching = True
         generation = self._load_generation
-        app = self.app
         bucket = self.current_bucket
         prefix = self._get_effective_fetch_prefix()
-        thread = threading.Thread(
-            target=self._fetch_objects,
-            args=(self._continuation_token, True, generation, app, bucket, prefix),
-            daemon=True,
+        token = self._continuation_token
+
+        prefetched = listing_cache.pop_prefetched_page(bucket, prefix, token)
+        if prefetched is not None:
+            self._on_objects_loaded(
+                prefetched["files"],
+                prefetched["folders"],
+                prefetched["continuation_token"],
+                True,
+                generation=generation,
+            )
+            return
+
+        self.is_loading_more = True
+        self._is_fetching = True
+        app = self.app
+        S3.submit_background(
+            self._fetch_objects, token, True, generation, app, bucket, prefix
         )
-        thread.start()
+
+    def _prefetch_next_page(self, bucket: str, prefix: str, token: str) -> None:
+        """Warm the next page in the background so scrolling has 0ms network wait."""
+        if not getattr(self.app, "enable_pagination", True):
+            return
+        pf_key = (bucket, prefix, token)
+        if pf_key in self._inflight_prefetches:
+            return
+        self._inflight_prefetches.add(pf_key)
+
+        def run_prefetch() -> None:
+            try:
+                response = S3.list_objects_for_prefix_paginated(
+                    bucket_name=bucket,
+                    prefix=prefix,
+                    max_keys=OBJECT_LIST_PAGE_SIZE,
+                    continuation_token=token,
+                )
+                listing_cache.set_prefetched_page(bucket, prefix, token, response)
+            except Exception:
+                pass
+            finally:
+                self._inflight_prefetches.discard(pf_key)
+
+        S3.submit_background(run_prefetch)
 
     def _fetch_objects(
         self,
@@ -636,49 +641,45 @@ class ObjectList(Static):
         *,
         generation: int | None = None,
         from_cache: bool = False,
+        cached_ui_folders: list[dict] | None = None,
+        cached_ui_files: list[dict] | None = None,
     ) -> None:
         """Handle successful objects loading incrementally in O(page_size)."""
         if generation is not None and generation != self._load_generation:
             return
         self._is_fetching = False
 
-        prefix_len = len(self.current_prefix)
-        new_folder_objects: list[dict] = []
-        for folder in folders:
-            prefix = folder.get("Prefix", "")
-            if prefix not in self._loaded_keys:
-                self._loaded_keys.add(prefix)
-                self._all_loaded_folders.append(folder)
-                folder_name = prefix[prefix_len:].rstrip("/")
-                if folder_name:
-                    new_folder_objects.append(self._create_folder_object(folder_name))
+        if from_cache and cached_ui_folders is not None and cached_ui_files is not None and not is_loading_more:
+            self._all_loaded_folders = list(folders)
+            self._all_loaded_files = list(files)
+            self._loaded_keys = {f.get("Prefix", "") for f in folders} | {f.get("Key", "") for f in files}
+            new_folder_objects = list(cached_ui_folders)
+            new_file_objects = [] if self.folders_only else list(cached_ui_files)
+        else:
+            prefix_len = len(self.current_prefix)
+            new_folder_objects = []
+            for folder in folders:
+                prefix = folder.get("Prefix", "")
+                if prefix not in self._loaded_keys:
+                    self._loaded_keys.add(prefix)
+                    self._all_loaded_folders.append(folder)
+                    folder_name = prefix[prefix_len:].rstrip("/")
+                    if folder_name:
+                        new_folder_objects.append(self._create_folder_object(folder_name))
 
-        new_file_objects: list[dict] = []
-        for file in files:
-            key = file.get("Key", "")
-            if key not in self._loaded_keys:
-                self._loaded_keys.add(key)
-                self._all_loaded_files.append(file)
-                if not self.folders_only:
-                    filename = key[prefix_len:]
-                    if filename:
-                        new_file_objects.append(self._create_file_object(filename, file))
+            new_file_objects = []
+            for file in files:
+                key = file.get("Key", "")
+                if key not in self._loaded_keys:
+                    self._loaded_keys.add(key)
+                    self._all_loaded_files.append(file)
+                    if not self.folders_only:
+                        filename = key[prefix_len:]
+                        if filename:
+                            new_file_objects.append(self._create_file_object(filename, file))
 
         self._continuation_token = next_token
         self.has_more_objects = next_token is not None
-
-        if not from_cache and self.current_bucket and not self._server_search_prefix:
-            enable_pagination = getattr(self.app, "enable_pagination", True)
-            listing_cache.set_prefix(
-                self.current_bucket,
-                self.current_prefix,
-                enable_pagination=enable_pagination,
-                value={
-                    "files": list(self._all_loaded_files),
-                    "folders": list(self._all_loaded_folders),
-                    "continuation_token": self._continuation_token,
-                },
-            )
 
         if is_loading_more:
             self._unsorted_folder_objects.extend(new_folder_objects)
@@ -701,6 +702,28 @@ class ObjectList(Static):
             self.objects = self._apply_filter_and_sort(ui_objects)
             self.is_loading = False
             self.call_after_refresh(self._focus_first_item)
+
+        if not from_cache and self.current_bucket and not self._server_search_prefix:
+            enable_pagination = getattr(self.app, "enable_pagination", True)
+            cache_entry: dict = {
+                "files": list(self._all_loaded_files),
+                "folders": list(self._all_loaded_folders),
+                "continuation_token": self._continuation_token,
+            }
+            if not self.folders_only:
+                cache_entry["ui_folders"] = list(self._unsorted_folder_objects)
+                cache_entry["ui_files"] = list(self._unsorted_file_objects)
+            listing_cache.set_prefix(
+                self.current_bucket,
+                self.current_prefix,
+                enable_pagination=enable_pagination,
+                value=cache_entry,
+            )
+
+        if next_token is not None and self.current_bucket:
+            self._prefetch_next_page(
+                self.current_bucket, self._get_effective_fetch_prefix(), next_token
+            )
 
         self._update_filter_status()
         self._execute_completion_callback()
@@ -807,6 +830,7 @@ class ObjectList(Static):
         """Create a folder object for the UI."""
         return {
             "key": folder_name,
+            "key_lower": folder_name.lower(),
             "is_folder": True,
             "size": "",
             "modified": "",
@@ -815,12 +839,19 @@ class ObjectList(Static):
 
     def _create_file_object(self, filename: str, s3_object: dict) -> dict:
         """Create a file object for the UI."""
+        dt = s3_object["LastModified"]
+        modified = (
+            f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d} {dt.hour:02d}:{dt.minute:02d}"
+            if hasattr(dt, "year")
+            else dt.strftime("%Y-%m-%d %H:%M")
+        )
         return {
             "key": filename,
+            "key_lower": filename.lower(),
             "is_folder": False,
             "size": format_file_size(s3_object["Size"]),
             "size_bytes": s3_object["Size"],
-            "modified": s3_object["LastModified"].strftime("%Y-%m-%d %H:%M"),
+            "modified": modified,
             "type": self._get_file_extension(filename),
         }
 
@@ -925,7 +956,8 @@ class ObjectList(Static):
             filtered = [
                 obj
                 for obj in ui_objects
-                if obj.get("key") == PARENT_DIR_KEY or needle in obj.get("key", "").lower()
+                if obj.get("key") == PARENT_DIR_KEY
+                or needle in (obj.get("key_lower") or obj.get("key", "").lower())
             ]
         if self.sort_column is not None:
             return self._sort_objects(filtered, self.sort_column, self.sort_ascending)
@@ -1068,8 +1100,10 @@ class ObjectList(Static):
             return False
         return obj.get("size_bytes", 0) < PREVIEW_LIMIT
 
-    def get_contextual_selection_actions(self) -> list[ObjectAction]:
+    def get_contextual_selection_actions(self) -> list:
         """Return contextually valid actions in priority order for the current selection."""
+        from s3ranger.ui.modals.actions_modal import ObjectAction
+
         if self.folders_only or self.selected_count <= 0:
             return []
 
@@ -1183,8 +1217,10 @@ class ObjectList(Static):
             ),
         ]
 
-    def get_contextual_browse_actions(self) -> list[ObjectAction]:
+    def get_contextual_browse_actions(self) -> list:
         """Return contextually valid actions when browsing without checkbox selection."""
+        from s3ranger.ui.modals.actions_modal import ObjectAction
+
         if self.folders_only or not self.current_bucket:
             return []
 
@@ -1293,6 +1329,8 @@ class ObjectList(Static):
                 return
             getattr(self, f"action_{action_name}")()
 
+        from s3ranger.ui.modals.actions_modal import ActionsModal
+
         self.app.push_screen(
             ActionsModal(self.get_actions_modal_title(), actions),
             on_action_selected,
@@ -1360,6 +1398,8 @@ class ObjectList(Static):
         if obj["size_bytes"] >= PREVIEW_LIMIT:
             self.notify("Preview is available only for files smaller than 10 MB", severity="warning")
             return
+        from s3ranger.ui.modals.preview_modal import PreviewModal
+
         self.app.push_screen(PreviewModal(self.current_bucket, self.current_prefix + obj["key"]))
 
     def action_download(self) -> None:
@@ -1548,6 +1588,8 @@ class ObjectList(Static):
             self._on_sort_selected(column_index)
             self.call_later(self.focus_list)
 
+        from s3ranger.ui.widgets.sort_overlay import SortOverlay
+
         self.app.push_screen(SortOverlay(object_list=self), on_sort_result)
 
     def _on_sort_selected(self, column_index: int | None) -> None:
@@ -1611,7 +1653,7 @@ class ObjectList(Static):
     def _get_name_sort_key(self, obj: dict) -> tuple:
         """Get sort key for name column - folders first, then files."""
         is_folder = obj.get("is_folder", False)
-        name = obj.get("key", "").lower()
+        name = obj.get("key_lower") or obj.get("key", "").lower()
         return (not is_folder, name)
 
     def _get_type_sort_key(self, obj: dict) -> tuple:
@@ -1668,38 +1710,39 @@ class ObjectList(Static):
 
     # Multi-selection methods
     def action_toggle_selection(self) -> None:
-        """Toggle selection of the currently focused item."""
+        """Toggle selection of the currently focused item in O(1)."""
         try:
-            list_view = self.query_one("#object-list", ListView)
-            if list_view.index is None:
+            list_view = self.query_one("#object-list", VirtualObjectListView)
+            idx = list_view.index
+            if idx is None or not (0 <= idx < len(self.objects)):
                 return
 
-            current_item = list_view.children[list_view.index]
-            if isinstance(current_item, ObjectItem) and current_item.can_select:
-                is_selected = current_item.toggle_selection()
-                object_key = current_item.object_key
+            obj = self.objects[idx]
+            object_key = obj.get("key", "")
+            if object_key == PARENT_DIR_KEY:
+                return
 
-                if is_selected:
-                    self._selected_keys.add(object_key)
-                else:
-                    self._selected_keys.discard(object_key)
+            if object_key in self._selected_keys:
+                self._selected_keys.discard(object_key)
+            else:
+                self._selected_keys.add(object_key)
 
-                self.selected_count = len(self._selected_keys)
-                self.post_message(self.MultiSelectionChanged(self.selected_count, self._selected_keys.copy()))
+            list_view.refresh_row(idx)
+            self.selected_count = len(self._selected_keys)
+            self.post_message(self.MultiSelectionChanged(self.selected_count, self._selected_keys.copy()))
         except Exception:
             pass
 
     def action_select_all(self) -> None:
-        """Select all items in the current view."""
+        """Select all items in the current view in O(N) Python set update + O(1) repaint."""
         try:
-            list_view = self.query_one("#object-list", ListView)
-            with self._batch_update():
-                for child in list_view.children:
-                    if isinstance(child, ObjectItem) and child.can_select:
-                        if not child.is_selected:
-                            child.is_selected = True
-                            self._selected_keys.add(child.object_key)
+            list_view = self.query_one("#object-list", VirtualObjectListView)
+            for obj in self.objects:
+                key = obj.get("key", "")
+                if key != PARENT_DIR_KEY:
+                    self._selected_keys.add(key)
 
+            list_view.refresh()
             self.selected_count = len(self._selected_keys)
             self.post_message(self.MultiSelectionChanged(self.selected_count, self._selected_keys.copy()))
         except Exception:
@@ -1728,19 +1771,16 @@ class ObjectList(Static):
         self._clear_all_selections()
 
     def _clear_all_selections(self) -> None:
-        """Internal method to clear all selections."""
+        """Internal method to clear all selections in O(1)."""
         try:
-            list_view = self.query_one("#object-list", ListView)
-            with self._batch_update():
-                for child in list_view.children:
-                    if isinstance(child, ObjectItem) and child.is_selected:
-                        child.is_selected = False
-
+            list_view = self.query_one("#object-list", VirtualObjectListView)
             self._selected_keys.clear()
+            list_view.refresh()
             self.selected_count = 0
             self.post_message(self.MultiSelectionChanged(0, set()))
         except Exception:
-            pass
+            self._selected_keys.clear()
+            self.selected_count = 0
 
     def get_selected_objects(self) -> list[dict]:
         """Get list of all selected objects."""

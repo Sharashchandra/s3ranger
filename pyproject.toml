@@ -21,7 +21,6 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
-    "awscli>=1.41.9",
     "boto3>=1.39.9",
     "click>=8.0.0",
     "textual>=4.0.0",
@@ -96,7 +95,10 @@ exclude = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "--cov=s3ranger --cov-branch --cov-report=term-missing --cov-report=html"
-markers = ["integration: requires the isolated Docker RustFS service"]
+markers = [
+    "integration: requires the isolated Docker RustFS service",
+    "stress: high-scale performance, memory, concurrency, and regression stress tests",
+]
 
 [tool.coverage.run]
 branch = true

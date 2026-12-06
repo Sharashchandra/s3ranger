@@ -10,7 +10,6 @@ from textual.containers import Container, Horizontal, Vertical
 from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
-from textual_fspicker import FileOpen, SelectDirectory
 
 from s3ranger.gateways.s3 import S3
 from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
@@ -274,6 +273,8 @@ class UploadModal(ModalScreen[bool]):
     @work
     async def action_file_picker(self) -> None:
         """Open file picker to select individual files."""
+        from textual_fspicker import FileOpen
+
         picker = FileOpen(location=FILE_PICKER_DEFAULT_PATH)
 
         if path := await self.app.push_screen_wait(picker):
@@ -288,6 +289,8 @@ class UploadModal(ModalScreen[bool]):
     @work
     async def action_folder_picker(self) -> None:
         """Open folder picker to select directories."""
+        from textual_fspicker import SelectDirectory
+
         picker = SelectDirectory(location=FILE_PICKER_DEFAULT_PATH)
 
         if path := await self.app.push_screen_wait(picker):

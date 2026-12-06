@@ -9,7 +9,6 @@ from textual.containers import Container, Horizontal, Vertical
 from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
-from textual_fspicker import SelectDirectory
 
 from s3ranger.gateways.s3 import S3
 from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
@@ -269,6 +268,8 @@ class DownloadModal(ModalScreen[bool]):
     @work
     async def action_file_picker(self) -> None:
         # Use SelectDirectory for both file and directory selection
+        from textual_fspicker import SelectDirectory
+
         picker = SelectDirectory(location=self.download_directory)
 
         if path := await self.app.push_screen_wait(picker):

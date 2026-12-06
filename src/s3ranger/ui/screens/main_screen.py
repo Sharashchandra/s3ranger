@@ -4,7 +4,6 @@ from textual.containers import Container
 from textual.screen import Screen
 from textual.widgets import ListView
 
-from s3ranger.ui.modals.help_modal import HelpModal
 from s3ranger.ui.widgets.bucket_list import BucketList
 from s3ranger.ui.widgets.contextual_footer import ContextualFooter
 from s3ranger.ui.widgets.object_list import ObjectList
@@ -144,4 +143,6 @@ class MainScreen(Screen):
 
     def action_help(self) -> None:
         """Show help information"""
+        from s3ranger.ui.modals.help_modal import HelpModal
+
         self.app.push_screen(HelpModal())

@@ -1,6 +1,7 @@
 """Tests for byte-level TransferProgress, cancellation, and modal progress flows."""
 
 import asyncio
+import io
 import threading
 from unittest.mock import Mock
 
@@ -160,6 +161,10 @@ def test_s3_gateway_progress_callbacks_and_cancellation(tmp_path):
     client.get_paginator.return_value.paginate.return_value = [
         {"Contents": [{"Key": "dir/a.txt", "Size": 4}, {"Key": "dir/b.txt", "Size": 6}]}
     ]
+    client.get_object.side_effect = [
+        {"Body": io.BytesIO(b"abcd")},
+        {"Body": io.BytesIO(b"efghij")},
+    ]
     dir_dl_progress = TransferProgress()
     S3.download_directory(
         client=client,
@@ -169,6 +174,7 @@ def test_s3_gateway_progress_callbacks_and_cancellation(tmp_path):
         progress=dir_dl_progress,
     )
     assert dir_dl_progress.total_bytes == 10
+    assert dir_dl_progress.bytes_transferred == 10
 
     copy_progress = TransferProgress()
     S3.copy_directory(

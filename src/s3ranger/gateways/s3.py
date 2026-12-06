@@ -1,15 +1,11 @@
 from collections import namedtuple
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import wraps
 import logging
 import os
 import threading
+from typing import Any
 from urllib.parse import quote, urlparse
-
-import boto3
-from boto3.s3.transfer import TransferConfig
-from botocore.config import Config
-from botocore.session import get_session
 
 from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress
@@ -19,21 +15,116 @@ logger = logging.getLogger(__name__)
 
 PREVIEW_LIMIT = 10_000_000  # Strictly less than 10 MB.
 S3_DELETE_BATCH_SIZE = 1000
+SMALL_FILE_THRESHOLD = 8 * 1024 * 1024  # 8 MiB single-request fast path
+SINGLE_COPY_MAX_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB S3 CopyObject ceiling
+STREAM_CHUNK_SIZE = 256 * 1024  # 256 KiB streaming read chunk
 
 S3Location = namedtuple("s3_location", ["bucket", "file_key"])
 
-CLIENT_CONFIG = Config(
-    max_pool_connections=32,
-    tcp_keepalive=True,
-    retries={"mode": "adaptive", "max_attempts": 5},
-)
+_UNSET = object()
+_lazy_lock = threading.Lock()
+_bg_executor_lock = threading.Lock()
+_bg_executor: ThreadPoolExecutor | None = None
 
-TRANSFER_CONFIG = TransferConfig(
-    multipart_threshold=8 * 1024 * 1024,
-    multipart_chunksize=8 * 1024 * 1024,
-    max_concurrency=16,
-    use_threads=True,
-)
+
+def _get_boto3():
+    mod = globals().get("boto3")
+    if mod is None:
+        with _lazy_lock:
+            mod = globals().get("boto3")
+            if mod is None:
+                import boto3 as _boto3
+
+                globals()["boto3"] = _boto3
+                mod = _boto3
+    return mod
+
+
+def _get_client_config():
+    cfg = globals().get("CLIENT_CONFIG")
+    if cfg is None:
+        with _lazy_lock:
+            cfg = globals().get("CLIENT_CONFIG")
+            if cfg is None:
+                from botocore.config import Config
+
+                cfg = Config(
+                    max_pool_connections=64,
+                    tcp_keepalive=True,
+                    retries={"mode": "adaptive", "max_attempts": 5},
+                )
+                globals()["CLIENT_CONFIG"] = cfg
+    return cfg
+
+
+def _get_transfer_config():
+    cfg = globals().get("TRANSFER_CONFIG")
+    if cfg is None:
+        with _lazy_lock:
+            cfg = globals().get("TRANSFER_CONFIG")
+            if cfg is None:
+                from boto3.s3.transfer import TransferConfig
+
+                cfg = TransferConfig(
+                    multipart_threshold=SMALL_FILE_THRESHOLD,
+                    multipart_chunksize=SMALL_FILE_THRESHOLD,
+                    max_concurrency=16,
+                    use_threads=True,
+                )
+                globals()["TRANSFER_CONFIG"] = cfg
+    return cfg
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily load heavy boto3/botocore modules on first attribute access."""
+    if name == "boto3":
+        return _get_boto3()
+    if name == "CLIENT_CONFIG":
+        return _get_client_config()
+    if name == "TRANSFER_CONFIG":
+        return _get_transfer_config()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _scan_files_recursive(root_dir: str):
+    """Yield ``(full_path, size_bytes)`` recursively using fast ``os.scandir``."""
+    stack = [root_dir]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=True):
+                    yield entry.path, entry.stat(follow_symlinks=True).st_size
+
+
+def _download_small_file(
+    client: Any,
+    bucket_name: str,
+    file_key: str,
+    local_file_path: str,
+    progress: TransferProgress | None = None,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Download a small object in a single GET request (zero HEAD roundtrips)."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise TransferCancelledError("Transfer cancelled")
+    response = client.get_object(Bucket=bucket_name, Key=file_key)
+    body = response["Body"]
+    try:
+        with open(local_file_path, "wb") as out:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TransferCancelledError("Transfer cancelled")
+                chunk = body.read(STREAM_CHUNK_SIZE)
+                if not chunk:
+                    break
+                out.write(chunk)
+                if progress is not None:
+                    progress.on_bytes(len(chunk))
+    finally:
+        body.close()
 
 
 def _run_parallel(
@@ -85,7 +176,8 @@ class S3:
 
     @classmethod
     def reset_client(cls) -> None:
-        """Close and clear any cached S3 client and invalidate listing cache."""
+        """Close and clear any cached S3 client, background executor, and listing cache."""
+        global _bg_executor
         with cls._client_lock:
             client = cls._cached_client
             cls._cached_client = None
@@ -94,10 +186,62 @@ class S3:
             close = getattr(client, "close", None)
             if callable(close):
                 close()
+        with _bg_executor_lock:
+            executor = _bg_executor
+            _bg_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         listing_cache.clear()
 
     @classmethod
+    def submit_background(cls, fn, *args, **kwargs) -> Future:
+        """Submit a background S3 task to the shared daemon worker pool."""
+        global _bg_executor
+        with _bg_executor_lock:
+            if _bg_executor is None:
+                _bg_executor = ThreadPoolExecutor(
+                    max_workers=6, thread_name_prefix="s3ranger-bg"
+                )
+            executor = _bg_executor
+        return executor.submit(fn, *args, **kwargs)
+
+    @classmethod
+    def configure(
+        cls,
+        *,
+        endpoint_url: Any = _UNSET,
+        region_name: Any = _UNSET,
+        profile_name: Any = _UNSET,
+        aws_access_key_id: Any = _UNSET,
+        aws_secret_access_key: Any = _UNSET,
+        aws_session_token: Any = _UNSET,
+    ) -> None:
+        """Atomically update S3 connection settings with at most one client/cache reset."""
+        changed = False
+        if endpoint_url is not _UNSET and cls._endpoint_url != endpoint_url:
+            cls._endpoint_url = endpoint_url
+            changed = True
+        if region_name is not _UNSET and cls._region_name != region_name:
+            cls._region_name = region_name
+            changed = True
+        if profile_name is not _UNSET and cls._profile_name != profile_name:
+            cls._profile_name = profile_name
+            changed = True
+        if aws_access_key_id is not _UNSET and cls._aws_access_key_id != aws_access_key_id:
+            cls._aws_access_key_id = aws_access_key_id
+            changed = True
+        if aws_secret_access_key is not _UNSET and cls._aws_secret_access_key != aws_secret_access_key:
+            cls._aws_secret_access_key = aws_secret_access_key
+            changed = True
+        if aws_session_token is not _UNSET and cls._aws_session_token != aws_session_token:
+            cls._aws_session_token = aws_session_token
+            changed = True
+        if changed:
+            cls.reset_client()
+
+    @classmethod
     def _build_client_cache_key(cls) -> tuple:
+        boto3_mod = _get_boto3()
         return (
             cls._endpoint_url,
             cls._region_name,
@@ -111,12 +255,13 @@ class S3:
             os.environ.get("AWS_PROFILE"),
             os.environ.get("AWS_DEFAULT_PROFILE"),
             os.environ.get("AWS_DEFAULT_REGION"),
-            boto3.Session,
+            boto3_mod.Session,
         )
 
     @classmethod
     def _create_client(cls):
-        client_kwargs = {"service_name": "s3", "config": CLIENT_CONFIG}
+        boto3_mod = _get_boto3()
+        client_kwargs = {"service_name": "s3", "config": _get_client_config()}
         if cls._endpoint_url:
             client_kwargs["endpoint_url"] = cls._endpoint_url
         if cls._region_name:
@@ -131,6 +276,8 @@ class S3:
 
         if cls._aws_access_key_id and cls._aws_secret_access_key:
             # Explicit keys must not inherit a profile from the environment.
+            from botocore.session import get_session
+
             botocore_session = get_session()
             botocore_session.get_component("config_store").set_config_variable("profile", None)
             session_kwargs["botocore_session"] = botocore_session
@@ -144,7 +291,7 @@ class S3:
         if cls._region_name:
             session_kwargs["region_name"] = cls._region_name
 
-        session = boto3.Session(**session_kwargs)
+        session = boto3_mod.Session(**session_kwargs)
         return session.client(**client_kwargs)
 
     @classmethod
@@ -248,7 +395,7 @@ class S3:
     @get_client
     @staticmethod
     def list_buckets(
-        client: boto3.client,
+        client: Any,
         *,
         prefix: str | None = None,
         max_buckets: int | None = None,
@@ -276,7 +423,7 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def list_objects(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None = None,
@@ -296,7 +443,7 @@ class S3:
     @get_client
     @resolve_s3_uri
     @staticmethod
-    def list_objects_for_prefix(client: boto3.client, *, bucket_name: str, prefix: str | None = None) -> dict:
+    def list_objects_for_prefix(client: Any, *, bucket_name: str, prefix: str | None = None) -> dict:
         """List objects in a bucket for a specific prefix."""
         paginator = client.get_paginator("list_objects_v2")
         response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=prefix or "", Delimiter="/")
@@ -315,7 +462,7 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def list_objects_for_prefix_paginated(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None = None,
@@ -354,7 +501,7 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def upload_file(
-        client: boto3.client,
+        client: Any,
         *,
         local_file_path: str,
         bucket_name: str,
@@ -372,7 +519,7 @@ class S3:
             key = prefix
 
         logger.debug("Uploading file '%s' to bucket '%s' with key '%s'", local_file_path, bucket_name, key)
-        kwargs: dict = {"Config": TRANSFER_CONFIG}
+        kwargs: dict = {"Config": _get_transfer_config()}
         if progress is not None:
             if progress.total_bytes == 0 and os.path.isfile(local_file_path):
                 progress.set_total_bytes(os.path.getsize(local_file_path))
@@ -381,7 +528,7 @@ class S3:
 
     @staticmethod
     def _upload_directory_parallel(
-        client: boto3.client,
+        client: Any,
         *,
         local_dir_path: str,
         bucket_name: str,
@@ -393,36 +540,42 @@ class S3:
             raise ValueError(f"Local path '{local_dir_path}' is not a directory")
 
         effective_cancel = cancel_event or (progress.cancel_event if progress else None)
-        uploads: list[tuple[str, str]] = []
-        total_size = 0
-        for root, _, files in os.walk(local_dir_path):
-            for file in files:
-                local_file_path = os.path.join(root, file)
-                relative_path = os.path.relpath(local_file_path, local_dir_path)
-                key = f"{base_prefix}{relative_path.replace(os.sep, '/')}"
-                uploads.append((local_file_path, key))
-                if progress is not None:
-                    total_size += os.path.getsize(local_file_path)
+        if effective_cancel is not None and effective_cancel.is_set():
+            raise TransferCancelledError("Transfer cancelled")
 
-        if progress is not None and total_size > 0:
-            progress.add_total_bytes(total_size)
-
-        upload_kwargs: dict = {"Config": TRANSFER_CONFIG}
+        upload_kwargs: dict = {"Config": _get_transfer_config()}
         if progress is not None:
             upload_kwargs["Callback"] = progress.on_bytes
 
-        def upload_one(item: tuple[str, str]) -> None:
-            local_file_path, key = item
+        def upload_one(local_file_path: str, key: str) -> None:
+            if effective_cancel is not None and effective_cancel.is_set():
+                raise TransferCancelledError("Transfer cancelled")
             logger.debug("Uploading file '%s' to bucket '%s' with key '%s'", local_file_path, bucket_name, key)
             client.upload_file(local_file_path, bucket_name, key, **upload_kwargs)
 
-        _run_parallel(uploads, upload_one, cancel_event=effective_cancel)
+        futures: list[Future] = []
+        with ThreadPoolExecutor(max_workers=MAX_TRANSFER_WORKERS) as executor:
+            try:
+                for local_file_path, file_size in _scan_files_recursive(local_dir_path):
+                    if effective_cancel is not None and effective_cancel.is_set():
+                        raise TransferCancelledError("Transfer cancelled")
+                    relative_path = os.path.relpath(local_file_path, local_dir_path)
+                    key = f"{base_prefix}{relative_path.replace(os.sep, '/')}"
+                    if progress is not None and file_size > 0:
+                        progress.add_total_bytes(file_size)
+                    futures.append(executor.submit(upload_one, local_file_path, key))
+                for future in futures:
+                    future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
 
     @get_client
     @resolve_s3_uri
     @staticmethod
     def upload_directory(
-        client: boto3.client,
+        client: Any,
         *,
         local_dir_path: str,
         bucket_name: str,
@@ -450,7 +603,7 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def upload_directory_via_boto3(
-        client: boto3.client,
+        client: Any,
         *,
         local_dir_path: str,
         bucket_name: str,
@@ -472,7 +625,7 @@ class S3:
 
     @get_client
     @staticmethod
-    def read_preview(client: boto3.client, *, bucket_name: str, key: str) -> bytes:
+    def read_preview(client: Any, *, bucket_name: str, key: str) -> bytes:
         """Read a small object into memory, always closing the response body."""
         response = client.get_object(Bucket=bucket_name, Key=key)
         body = response["Body"]
@@ -490,7 +643,7 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def download_file(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str,
@@ -513,7 +666,7 @@ class S3:
             os.makedirs(directory_path, exist_ok=True)
 
         logger.debug("Downloading file from s3://%s/%s to %s", bucket_name, prefix, local_file_path)
-        kwargs: dict = {"Config": TRANSFER_CONFIG}
+        kwargs: dict = {"Config": _get_transfer_config()}
         if progress is not None:
             if progress.total_bytes == 0:
                 try:
@@ -527,7 +680,7 @@ class S3:
 
     @staticmethod
     def _download_directory_parallel(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None,
@@ -536,6 +689,9 @@ class S3:
         cancel_event: threading.Event | None = None,
     ) -> None:
         effective_cancel = cancel_event or (progress.cancel_event if progress else None)
+        if effective_cancel is not None and effective_cancel.is_set():
+            raise TransferCancelledError("Transfer cancelled")
+
         paginator = client.get_paginator("list_objects_v2")
         effective_prefix = prefix or ""
         response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=effective_prefix)
@@ -543,49 +699,70 @@ class S3:
         s3_dir_name = effective_prefix.rstrip("/").split("/")[-1] if effective_prefix else "root"
         target_dir = os.path.join(local_dir_path, s3_dir_name)
         os.makedirs(target_dir, exist_ok=True)
+        created_dirs: set[str] = {target_dir}
 
         logger.debug("Downloading directory from s3://%s/%s to %s", bucket_name, prefix, target_dir)
 
-        downloads: list[tuple[str, str]] = []
-        parent_dirs: set[str] = set()
-        total_size = 0
-        for response in response_iterator:
-            if effective_cancel is not None and effective_cancel.is_set():
-                raise TransferCancelledError("Transfer cancelled")
-            for obj in response.get("Contents", ()):
-                file_key = obj["Key"]
-                if file_key.endswith("/"):
-                    continue
-                if effective_prefix and file_key.startswith(effective_prefix):
-                    relative_path = file_key[len(effective_prefix) :].lstrip("/")
-                else:
-                    relative_path = file_key.lstrip("/")
-                local_file_path = os.path.join(target_dir, relative_path)
-                parent_dirs.add(os.path.dirname(local_file_path))
-                downloads.append((file_key, local_file_path))
-                total_size += obj.get("Size", 0)
-
-        if progress is not None and total_size > 0:
-            progress.add_total_bytes(total_size)
-
-        for parent in parent_dirs:
-            os.makedirs(parent, exist_ok=True)
-
-        download_kwargs: dict = {"Config": TRANSFER_CONFIG}
+        download_kwargs: dict = {"Config": _get_transfer_config()}
         if progress is not None:
             download_kwargs["Callback"] = progress.on_bytes
 
-        def download_one(item: tuple[str, str]) -> None:
-            file_key, local_file_path = item
-            client.download_file(bucket_name, file_key, local_file_path, **download_kwargs)
+        def download_one(file_key: str, local_file_path: str, size: int | None) -> None:
+            if effective_cancel is not None and effective_cancel.is_set():
+                raise TransferCancelledError("Transfer cancelled")
+            if isinstance(size, int) and size < SMALL_FILE_THRESHOLD:
+                _download_small_file(
+                    client,
+                    bucket_name,
+                    file_key,
+                    local_file_path,
+                    progress=progress,
+                    cancel_event=effective_cancel,
+                )
+            else:
+                client.download_file(bucket_name, file_key, local_file_path, **download_kwargs)
 
-        _run_parallel(downloads, download_one, cancel_event=effective_cancel)
+        futures: list[Future] = []
+        with ThreadPoolExecutor(max_workers=MAX_TRANSFER_WORKERS) as executor:
+            try:
+                for response in response_iterator:
+                    if effective_cancel is not None and effective_cancel.is_set():
+                        raise TransferCancelledError("Transfer cancelled")
+                    page_bytes = 0
+                    page_items: list[tuple[str, str, int | None]] = []
+                    for obj in response.get("Contents", ()):
+                        file_key = obj["Key"]
+                        if file_key.endswith("/"):
+                            continue
+                        if effective_prefix and file_key.startswith(effective_prefix):
+                            relative_path = file_key[len(effective_prefix) :].lstrip("/")
+                        else:
+                            relative_path = file_key.lstrip("/")
+                        local_file_path = os.path.join(target_dir, relative_path)
+                        parent = os.path.dirname(local_file_path)
+                        if parent not in created_dirs:
+                            os.makedirs(parent, exist_ok=True)
+                            created_dirs.add(parent)
+                        size = obj.get("Size")
+                        if isinstance(size, int):
+                            page_bytes += size
+                        page_items.append((file_key, local_file_path, size))
+                    if progress is not None and page_bytes > 0:
+                        progress.add_total_bytes(page_bytes)
+                    for file_key, local_file_path, size in page_items:
+                        futures.append(executor.submit(download_one, file_key, local_file_path, size))
+                for future in futures:
+                    future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
 
     @get_client
     @resolve_s3_uri
     @staticmethod
     def download_directory(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None = None,
@@ -593,7 +770,7 @@ class S3:
         progress: TransferProgress | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        """Download a directory from S3 using parallel boto3 transfers."""
+        """Download a directory from S3 using pipelined parallel boto3 transfers."""
         S3._download_directory_parallel(
             client,
             bucket_name=bucket_name,
@@ -607,7 +784,7 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def download_directory_via_boto3(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None = None,
@@ -615,7 +792,7 @@ class S3:
         progress: TransferProgress | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        """Download a directory from S3 using parallel boto3 transfers."""
+        """Download a directory from S3 using pipelined parallel boto3 transfers."""
         S3._download_directory_parallel(
             client,
             bucket_name=bucket_name,
@@ -631,7 +808,7 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def delete_file(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str,
@@ -643,7 +820,7 @@ class S3:
     @get_client
     @staticmethod
     def delete_files(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         keys: list[str],
@@ -673,26 +850,49 @@ class S3:
 
     @staticmethod
     def _delete_directory_parallel(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TransferCancelledError("Transfer cancelled")
         paginator = client.get_paginator("list_objects_v2")
         response_iterator = paginator.paginate(Bucket=bucket_name, Prefix=prefix or "")
 
         logger.debug("Deleting directory s3://%s/%s", bucket_name, prefix)
-        keys: list[str] = []
-        for response in response_iterator:
+
+        def delete_batch(objects: list[dict]) -> list[dict]:
             if cancel_event is not None and cancel_event.is_set():
                 raise TransferCancelledError("Transfer cancelled")
-            for obj in response.get("Contents", ()):
-                keys.append(obj["Key"])
+            response = client.delete_objects(Bucket=bucket_name, Delete={"Objects": objects})
+            if isinstance(response, dict):
+                return response.get("Errors", [])
+            return []
 
-        errors = S3.delete_files(
-            client=client, bucket_name=bucket_name, keys=keys, cancel_event=cancel_event
-        )
+        pending: list[dict] = []
+        futures: list[Future] = []
+        errors: list[dict] = []
+        with ThreadPoolExecutor(max_workers=MAX_TRANSFER_WORKERS) as executor:
+            try:
+                for response in response_iterator:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TransferCancelledError("Transfer cancelled")
+                    for obj in response.get("Contents", ()):
+                        pending.append({"Key": obj["Key"]})
+                        if len(pending) >= S3_DELETE_BATCH_SIZE:
+                            futures.append(executor.submit(delete_batch, pending))
+                            pending = []
+                if pending:
+                    futures.append(executor.submit(delete_batch, pending))
+                for future in futures:
+                    errors.extend(future.result())
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+
         if errors:
             raise RuntimeError(f"Failed to delete {len(errors)} objects: {errors[0]}")
 
@@ -700,13 +900,13 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def delete_directory(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        """Delete a directory from S3 using parallel batch delete_objects."""
+        """Delete a directory from S3 using pipelined parallel batch delete_objects."""
         S3._delete_directory_parallel(
             client, bucket_name=bucket_name, prefix=prefix, cancel_event=cancel_event
         )
@@ -715,13 +915,13 @@ class S3:
     @resolve_s3_uri
     @staticmethod
     def delete_directory_via_boto3(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         prefix: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        """Delete a directory from S3 using parallel batch delete_objects."""
+        """Delete a directory from S3 using pipelined parallel batch delete_objects."""
         S3._delete_directory_parallel(
             client, bucket_name=bucket_name, prefix=prefix, cancel_event=cancel_event
         )
@@ -731,7 +931,7 @@ class S3:
     @get_client
     @staticmethod
     def move_file(
-        client: boto3.client,
+        client: Any,
         *,
         source_s3_bucket: str,
         source_s3_key: str,
@@ -755,7 +955,7 @@ class S3:
 
     @staticmethod
     def _copy_directory_parallel(
-        client: boto3.client,
+        client: Any,
         *,
         source_s3_bucket: str,
         source_s3_prefix: str,
@@ -765,44 +965,69 @@ class S3:
         cancel_event: threading.Event | None = None,
     ) -> list[str]:
         effective_cancel = cancel_event or (progress.cancel_event if progress else None)
+        if effective_cancel is not None and effective_cancel.is_set():
+            raise TransferCancelledError("Transfer cancelled")
         paginator = client.get_paginator("list_objects_v2")
         response_iterator = paginator.paginate(Bucket=source_s3_bucket, Prefix=source_s3_prefix)
 
-        pairs: list[tuple[str, str]] = []
-        total_size = 0
-        for response in response_iterator:
-            if effective_cancel is not None and effective_cancel.is_set():
-                raise TransferCancelledError("Transfer cancelled")
-            for obj in response.get("Contents", ()):
-                src_key = obj["Key"]
-                rel = src_key[len(source_s3_prefix) :] if src_key.startswith(source_s3_prefix) else src_key
-                dst_key = f"{destination_s3_prefix}{rel}"
-                pairs.append((src_key, dst_key))
-                total_size += obj.get("Size", 0)
-
-        if progress is not None and total_size > 0:
-            progress.add_total_bytes(total_size)
-
-        copy_kwargs: dict = {"Config": TRANSFER_CONFIG}
+        copy_kwargs: dict = {"Config": _get_transfer_config()}
         if progress is not None:
             copy_kwargs["Callback"] = progress.on_bytes
 
-        def copy_one(pair: tuple[str, str]) -> str:
-            src_key, dst_key = pair
-            client.copy(
-                {"Bucket": source_s3_bucket, "Key": src_key},
-                destination_s3_bucket,
-                dst_key,
-                **copy_kwargs,
-            )
+        def copy_one(src_key: str, dst_key: str, size: int | None) -> str:
+            if effective_cancel is not None and effective_cancel.is_set():
+                raise TransferCancelledError("Transfer cancelled")
+            if isinstance(size, int) and size < SINGLE_COPY_MAX_BYTES:
+                client.copy_object(
+                    Bucket=destination_s3_bucket,
+                    CopySource={"Bucket": source_s3_bucket, "Key": src_key},
+                    Key=dst_key,
+                )
+                if progress is not None and size > 0:
+                    progress.on_bytes(size)
+            else:
+                client.copy(
+                    {"Bucket": source_s3_bucket, "Key": src_key},
+                    destination_s3_bucket,
+                    dst_key,
+                    **copy_kwargs,
+                )
             return src_key
 
-        return _run_parallel(pairs, copy_one, cancel_event=effective_cancel)
+        futures: list[Future] = []
+        with ThreadPoolExecutor(max_workers=MAX_TRANSFER_WORKERS) as executor:
+            try:
+                for response in response_iterator:
+                    if effective_cancel is not None and effective_cancel.is_set():
+                        raise TransferCancelledError("Transfer cancelled")
+                    page_bytes = 0
+                    page_items: list[tuple[str, str, int | None]] = []
+                    for obj in response.get("Contents", ()):
+                        src_key = obj["Key"]
+                        rel = (
+                            src_key[len(source_s3_prefix) :]
+                            if src_key.startswith(source_s3_prefix)
+                            else src_key
+                        )
+                        dst_key = f"{destination_s3_prefix}{rel}"
+                        size = obj.get("Size")
+                        if isinstance(size, int):
+                            page_bytes += size
+                        page_items.append((src_key, dst_key, size))
+                    if progress is not None and page_bytes > 0:
+                        progress.add_total_bytes(page_bytes)
+                    for src_key, dst_key, size in page_items:
+                        futures.append(executor.submit(copy_one, src_key, dst_key, size))
+                return [future.result() for future in futures]
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
 
     @get_client
     @staticmethod
     def move_directory(
-        client: boto3.client,
+        client: Any,
         *,
         source_s3_bucket: str,
         source_s3_prefix: str,
@@ -843,7 +1068,7 @@ class S3:
     @get_client
     @staticmethod
     def copy_file(
-        client: boto3.client,
+        client: Any,
         *,
         source_s3_bucket: str,
         source_s3_key: str,
@@ -867,7 +1092,7 @@ class S3:
     @get_client
     @staticmethod
     def copy_directory(
-        client: boto3.client,
+        client: Any,
         *,
         source_s3_bucket: str,
         source_s3_prefix: str,
@@ -899,7 +1124,7 @@ class S3:
     @get_client
     @staticmethod
     def get_object_https_url(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         key: str = "",
@@ -916,7 +1141,7 @@ class S3:
     @get_client
     @staticmethod
     def generate_presigned_url(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         key: str,
@@ -932,7 +1157,7 @@ class S3:
     @get_client
     @staticmethod
     def get_object_metadata(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         key: str,
@@ -957,7 +1182,7 @@ class S3:
     @get_client
     @staticmethod
     def get_object_tags(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         key: str,
@@ -969,7 +1194,7 @@ class S3:
     @get_client
     @staticmethod
     def put_object_tags(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         key: str,
@@ -989,7 +1214,7 @@ class S3:
     @get_client
     @staticmethod
     def update_object_metadata(
-        client: boto3.client,
+        client: Any,
         *,
         bucket_name: str,
         key: str,
