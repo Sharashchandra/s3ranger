@@ -1,6 +1,7 @@
 """Read-only object preview with literal, case-insensitive search."""
 
 import asyncio
+from bisect import bisect_right
 import re
 
 from rich.cells import cell_len
@@ -14,6 +15,8 @@ from textual.widgets.text_area import Selection
 
 from s3ranger.gateways.s3 import S3
 
+_BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
 
 def preview_text(data: bytes) -> tuple[str, str]:
     """Decode Unicode text, rejecting binary content."""
@@ -22,7 +25,7 @@ def preview_text(data: bytes) -> tuple[str, str]:
             "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
         )
         text = data.decode(encoding)
-        if any(ord(char) < 32 and char not in "\n\r\t" for char in text):
+        if _BINARY_CONTROL_RE.search(text) is not None:
             raise ValueError("Binary control characters")
         return text.replace("\r\n", "\n").replace("\r", "\n"), "Text"
     except (UnicodeError, ValueError) as error:
@@ -56,6 +59,9 @@ class PreviewModal(ModalScreen[None]):
         self.bucket = bucket
         self.key = key
         self.match: tuple[int, int] | None = None
+        self._text: str = ""
+        self._text_lower: str = ""
+        self._line_starts: list[int] = [0]
 
     def compose(self) -> ComposeResult:
         with Container(id="preview-dialog"):
@@ -85,16 +91,73 @@ class PreviewModal(ModalScreen[None]):
         self.query_one(TextArea).focus()
         self.load_preview()
 
+    @staticmethod
+    def _build_line_starts(text: str) -> list[int]:
+        """Index line start offsets once for O(log L) offset-to-location lookups."""
+        starts = [0]
+        pos = text.find("\n")
+        while pos != -1:
+            starts.append(pos + 1)
+            pos = text.find("\n", pos + 1)
+        return starts
+
+    def _offset_to_location(self, offset: int) -> tuple[int, int]:
+        row = bisect_right(self._line_starts, offset) - 1
+        return row, offset - self._line_starts[row]
+
+    def _find_span(self, query: str, *, previous: bool) -> tuple[int, int] | None:
+        """Find the next or previous case-insensitive literal match in O(1) memory."""
+        needle = query.lower()
+        nlen = len(needle)
+        if not needle or len(self._text_lower) != len(self._text):
+            return self._find_span_regex(query, previous=previous)
+
+        if previous:
+            limit = self.match[0] if self.match else len(self._text_lower)
+            idx = self._text_lower.rfind(needle, 0, limit)
+            if idx == -1:
+                idx = self._text_lower.rfind(needle)
+        else:
+            start = self.match[1] if self.match else 0
+            idx = self._text_lower.find(needle, start)
+            if idx == -1:
+                idx = self._text_lower.find(needle)
+        if idx == -1:
+            return None
+        return idx, idx + nlen
+
+    def _find_span_regex(self, query: str, *, previous: bool) -> tuple[int, int] | None:
+        """Fallback for rare Unicode characters whose lowercase changes string length."""
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        matches = [m.span() for m in pattern.finditer(self._text)]
+        if not matches:
+            return None
+        if previous:
+            end = self.match[0] if self.match else len(self._text)
+            for span in reversed(matches):
+                if span[1] <= end:
+                    return span
+            return matches[-1]
+        start = self.match[1] if self.match else 0
+        for span in matches:
+            if span[0] >= start:
+                return span
+        return matches[0]
+
     @work(exclusive=True)
     async def load_preview(self) -> None:
         try:
 
-            def fetch() -> tuple[str, str]:
-                return preview_text(
+            def fetch() -> tuple[str, str, str, list[int]]:
+                text, mode = preview_text(
                     S3.read_preview(bucket_name=self.bucket, key=self.key)
                 )
+                return text, mode, text.lower(), self._build_line_starts(text)
 
-            text, mode = await asyncio.to_thread(fetch)
+            text, mode, text_lower, line_starts = await asyncio.to_thread(fetch)
+            self._text = text
+            self._text_lower = text_lower
+            self._line_starts = line_starts
             self.query_one(TextArea).load_text(text)
             self.query_one("#preview-status", Static).update(
                 f"{mode}" + (" · Empty file" if not text else "")
@@ -131,31 +194,18 @@ class PreviewModal(ModalScreen[None]):
         if not query:
             return
         area = self.query_one(TextArea)
-        text = area.text
-        pattern = re.compile(re.escape(query), re.IGNORECASE)
-        if previous:
-            end = self.match[0] if self.match else len(text)
-            match = None
-            for candidate in pattern.finditer(text, 0, end):
-                match = candidate
-            if match is None:
-                for candidate in pattern.finditer(text):
-                    match = candidate
-        else:
-            start = self.match[1] if self.match else 0
-            match = pattern.search(text, start) or pattern.search(text)
+        span = self._find_span(query, previous=previous)
         status = self.query_one("#preview-status", Static)
-        if match is None:
+        if span is None:
             status.update("No matches")
             return
-        self.match = match.span()
 
-        def location(offset: int) -> tuple[int, int]:
-            return text.count("\n", 0, offset), offset - text.rfind("\n", 0, offset) - 1
-
-        area.selection = Selection(location(match.start()), location(match.end()))
+        self.match = span
+        area.selection = Selection(
+            self._offset_to_location(span[0]), self._offset_to_location(span[1])
+        )
         row, column = area.selection.start
         prefix = area.document.get_line(row)[:column].expandtabs(area.indent_width)
         area.scroll_to(x=cell_len(prefix), y=row, animate=False)
         area.focus()
-        status.update(f"Match on line {area.selection.start[0] + 1} · Search wraps")
+        status.update(f"Match on line {row + 1} · Search wraps")

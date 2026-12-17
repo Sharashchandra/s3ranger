@@ -1,14 +1,14 @@
-"""S3 request contracts and failure handling without network access."""
+"""S3 request contracts, client caching, parallel transfers and failure handling."""
 
 import os
-import subprocess
 from unittest.mock import ANY, Mock
 
 import boto3
 from botocore.stub import Stubber
 import pytest
 
-from s3ranger.gateways.s3 import S3
+from s3ranger.gateways.cache import S3ListingCache
+from s3ranger.gateways.s3 import CLIENT_CONFIG, S3, TRANSFER_CONFIG
 
 
 @pytest.fixture
@@ -88,7 +88,7 @@ def test_paginated_listing_accumulates_all_pages():
 @pytest.mark.parametrize(
     "explicit,profile", [(False, False), (False, True), (True, False), (True, True)]
 )
-def test_client_credential_precedence(monkeypatch, explicit, profile):
+def test_client_credential_precedence_and_pooling(monkeypatch, explicit, profile):
     session = Mock()
     monkeypatch.setattr("s3ranger.gateways.s3.boto3.Session", session)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "environment")
@@ -102,6 +102,8 @@ def test_client_credential_precedence(monkeypatch, explicit, profile):
         S3.set_profile_name("work")
     session.return_value.client.return_value.list_buckets.return_value = {}
     S3.list_buckets()
+    # Second call with identical config must reuse the cached pooled client.
+    S3.list_buckets()
     expected = {"region_name": "eu-west-1"}
     if explicit:
         expected.update(
@@ -114,10 +116,18 @@ def test_client_credential_precedence(monkeypatch, explicit, profile):
         expected["profile_name"] = "work"
     session.assert_called_once_with(**expected)
     session.return_value.client.assert_called_once_with(
-        service_name="s3", endpoint_url="http://localhost:9000", region_name="eu-west-1"
+        service_name="s3",
+        config=CLIENT_CONFIG,
+        endpoint_url="http://localhost:9000",
+        region_name="eu-west-1",
     )
     assert os.environ["AWS_ACCESS_KEY_ID"] == "environment"
     assert os.environ["AWS_PROFILE"] == "environment-profile"
+    # Changing an ambient env var invalidates and closes the previous client.
+    monkeypatch.setenv("AWS_PROFILE", "other-profile")
+    S3.list_buckets()
+    assert session.call_count == 2
+    session.return_value.client.return_value.close.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -137,17 +147,14 @@ def test_explicit_credentials_ignore_ambient_profiles(monkeypatch, profiles, tok
 
     @S3.get_client
     def request(*, client):
-        try:
-            credentials = client._request_signer._credentials.get_frozen_credentials()
-            assert credentials.access_key == "explicit-key"
-            assert credentials.secret_key == "explicit-secret"
-            assert credentials.token == token
-            with Stubber(client) as stub:
-                stub.add_response("list_buckets", {"Buckets": []}, {})
-                assert client.list_buckets()["Buckets"] == []
-                stub.assert_no_pending_responses()
-        finally:
-            client.close()
+        credentials = client._request_signer._credentials.get_frozen_credentials()
+        assert credentials.access_key == "explicit-key"
+        assert credentials.secret_key == "explicit-secret"
+        assert credentials.token == token
+        with Stubber(client) as stub:
+            stub.add_response("list_buckets", {"Buckets": []}, {})
+            assert client.list_buckets()["Buckets"] == []
+            stub.assert_no_pending_responses()
 
     request()
     assert dict(os.environ) == environment
@@ -166,7 +173,7 @@ def test_default_client_preserves_environment(monkeypatch):
     session.client.return_value.list_buckets.return_value = {}
     S3.list_buckets()
     assert observed == ["environment"]
-    session.client.assert_called_once_with(service_name="s3")
+    session.client.assert_called_once_with(service_name="s3", config=CLIENT_CONFIG)
     monkeypatch.setattr(
         "s3ranger.gateways.s3.boto3.Session", Mock(side_effect=RuntimeError("failure"))
     )
@@ -175,30 +182,35 @@ def test_default_client_preserves_environment(monkeypatch):
     assert os.environ["AWS_ACCESS_KEY_ID"] == "environment"
 
 
-def test_cli_environment_and_failure(monkeypatch):
-    run = Mock(return_value=Mock(stdout="ok"))
-    monkeypatch.setattr(subprocess, "run", run)
-    S3.set_credentials("key", "secret", "token")
-    S3.set_endpoint_url("http://localhost:9000")
-    S3.set_region_name("us-east-1")
-    assert S3._run_aws_cli_command(["s3", "ls"]) == "ok"
-    assert run.call_args.args[0] == [
-        "aws",
-        "s3",
-        "ls",
-        "--endpoint-url",
-        "http://localhost:9000",
-        "--region",
-        "us-east-1",
-    ]
-    assert run.call_args.kwargs["env"]["AWS_SESSION_TOKEN"] == "token"
-    S3.set_profile_name("work")
-    S3._run_aws_cli_command(["s3", "ls"])
-    assert run.call_args.args[0][-2:] == ["--profile", "work"]
-    assert "AWS_ACCESS_KEY_ID" not in run.call_args.kwargs["env"]
-    run.side_effect = subprocess.CalledProcessError(1, "aws", stderr="Access denied")
-    with pytest.raises(RuntimeError, match="Access denied"):
-        S3._run_aws_cli_command(["s3", "ls"])
+def test_listing_cache_ttl_lru_and_invalidation(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("s3ranger.gateways.cache.time.monotonic", lambda: now[0])
+    cache = S3ListingCache(max_entries=2, ttl_seconds=10.0)
+    assert cache.get_buckets(enable_pagination=True) is None
+    cache.set_buckets(enable_pagination=True, value={"buckets": ["a"], "continuation_token": None})
+    assert cache.get_buckets(enable_pagination=True)["buckets"] == ["a"]
+    now[0] = 115.0
+    assert cache.get_buckets(enable_pagination=True) is None
+
+    now[0] = 200.0
+    cache.set_prefix("b1", "", enable_pagination=True, value={"files": [1], "folders": [], "continuation_token": None})
+    cache.set_prefix("b1", "sub/", enable_pagination=True, value={"files": [2], "folders": [], "continuation_token": None})
+    # Touch ("b1", "") so ("b1", "sub/") is evicted when adding a 3rd entry.
+    assert cache.get_prefix("b1", "", enable_pagination=True)["files"] == [1]
+    cache.set_prefix("b2", "", enable_pagination=True, value={"files": [3], "folders": [], "continuation_token": None})
+    assert cache.get_prefix("b1", "sub/", enable_pagination=True) is None
+    assert cache.get_prefix("b1", "", enable_pagination=True)["files"] == [1]
+
+    cache.invalidate_prefix("b1", "")
+    assert cache.get_prefix("b1", "", enable_pagination=True) is None
+    cache.invalidate_prefix("b2")
+    assert cache.get_prefix("b2", "", enable_pagination=True) is None
+
+    cache.set_prefix("b2", "x/", enable_pagination=True, value={"files": [], "folders": [], "continuation_token": None})
+    now[0] = 220.0
+    assert cache.get_prefix("b2", "x/", enable_pagination=True) is None
+    cache.invalidate_buckets()
+    cache.clear()
 
 
 @pytest.mark.parametrize(
@@ -213,22 +225,25 @@ def test_upload_file(prefix, key):
         local_file_path="/source/file.txt",
         prefix=prefix,
     )
-    client.upload_file.assert_called_once_with("/source/file.txt", "bucket", key)
+    client.upload_file.assert_called_once_with(
+        "/source/file.txt", "bucket", key, Config=TRANSFER_CONFIG
+    )
 
 
-def test_directory_uploads_and_cli_commands(tmp_path, monkeypatch):
+def test_parallel_directory_uploads(tmp_path):
     directory = tmp_path / "docs"
     directory.mkdir()
     (directory / "a.txt").write_text("a")
     (directory / "nested").mkdir()
     (directory / "nested/b.txt").write_text("b")
-    command = Mock()
-    monkeypatch.setattr(S3, "_run_aws_cli_command", command)
-    S3.upload_directory(local_dir_path=str(directory), s3_uri="s3://bucket/dir/")
-    command.assert_called_with(
-        ["s3", "cp", str(directory), "s3://bucket/dir/docs", "--recursive"]
-    )
+
     client = Mock()
+    S3.upload_directory(client=client, local_dir_path=str(directory), s3_uri="s3://bucket/dir/")
+    assert {call.args[2] for call in client.upload_file.call_args_list} == {
+        "dir/docs/a.txt",
+        "dir/docs/nested/b.txt",
+    }
+    client.reset_mock()
     S3.upload_directory_via_boto3(
         client=client, local_dir_path=str(directory), bucket_name="bucket"
     )
@@ -237,9 +252,8 @@ def test_directory_uploads_and_cli_commands(tmp_path, monkeypatch):
         "nested/b.txt",
     }
     for method in (S3.upload_directory, S3.upload_directory_via_boto3):
-        kw = {"client": client} if method == S3.upload_directory_via_boto3 else {}
         with pytest.raises(ValueError):
-            method(local_dir_path=str(tmp_path / "missing"), bucket_name="bucket", **kw)
+            method(client=client, local_dir_path=str(tmp_path / "missing"), bucket_name="bucket")
 
 
 @pytest.mark.parametrize("destination", ["out/", "out/renamed.txt", "renamed.txt"])
@@ -253,7 +267,9 @@ def test_file_download_creates_parent(tmp_path, monkeypatch, destination):
         local_dir_path=destination,
     )
     expected = "out/file.txt" if destination.endswith("/") else destination
-    client.download_file.assert_called_once_with("bucket", "dir/file.txt", expected)
+    client.download_file.assert_called_once_with(
+        "bucket", "dir/file.txt", expected, Config=TRANSFER_CONFIG
+    )
     S3.download_file(
         client=client,
         bucket_name="bucket",
@@ -266,7 +282,13 @@ def test_recursive_download_and_delete(tmp_path, monkeypatch):
     client = Mock()
     client.get_paginator.return_value.paginate.return_value = [
         {},
-        {"Contents": [{"Key": "dir/a.txt"}, {"Key": "dir/nested/b.txt"}]},
+        {
+            "Contents": [
+                {"Key": "dir/"},
+                {"Key": "dir/a.txt"},
+                {"Key": "dir/nested/b.txt"},
+            ]
+        },
     ]
     S3.download_directory_via_boto3(
         client=client, bucket_name="bucket", prefix="dir/", local_dir_path=str(tmp_path)
@@ -278,28 +300,38 @@ def test_recursive_download_and_delete(tmp_path, monkeypatch):
     S3.delete_directory_via_boto3(client=client, bucket_name="bucket", prefix="dir/")
     client.delete_objects.assert_called_once_with(
         Bucket="bucket",
-        Delete={"Objects": [{"Key": "dir/a.txt"}, {"Key": "dir/nested/b.txt"}]},
+        Delete={
+            "Objects": [
+                {"Key": "dir/"},
+                {"Key": "dir/a.txt"},
+                {"Key": "dir/nested/b.txt"},
+            ]
+        },
     )
-    client.get_paginator.return_value.paginate.return_value = []
-    S3.download_directory_via_boto3(
-        client=client, bucket_name="bucket", local_dir_path=str(tmp_path)
-    )
-    assert (tmp_path / "root").is_dir()
-    command = Mock()
-    monkeypatch.setattr(S3, "_run_aws_cli_command", command)
+    client.reset_mock()
+    client.get_paginator.return_value.paginate.return_value = [
+        {"Contents": [{"Key": "top.txt"}]}
+    ]
     monkeypatch.chdir(tmp_path)
-    S3.download_directory(bucket_name="bucket")
-    command.assert_called_with(
-        ["s3", "cp", "s3://bucket/", str(tmp_path / "root") + "/", "--recursive"]
+    S3.download_directory(client=client, bucket_name="bucket")
+    assert (tmp_path / "root").is_dir()
+    client.download_file.assert_called_once_with(
+        "bucket", "top.txt", str(tmp_path / "root/top.txt"), Config=TRANSFER_CONFIG
     )
-    S3.download_directory(
-        bucket_name="bucket", prefix="dir/", local_dir_path=str(tmp_path)
-    )
-    command.assert_called_with(
-        ["s3", "cp", "s3://bucket/dir/", str(tmp_path / "dir") + "/", "--recursive"]
-    )
-    S3.delete_directory(bucket_name="bucket")
-    command.assert_called_with(["s3", "rm", "s3://bucket/", "--recursive"])
+    client.reset_mock()
+    client.delete_objects.return_value = {"Errors": [{"Key": "top.txt", "Code": "AccessDenied"}]}
+    with pytest.raises(RuntimeError, match="Failed to delete 1 objects"):
+        S3.delete_directory(client=client, bucket_name="bucket")
+
+    # Empty key list and multi-batch (>1000) delete_files
+    client.reset_mock()
+    assert S3.delete_files(client=client, bucket_name="bucket", keys=[]) == []
+    client.delete_objects.assert_not_called()
+    client.delete_objects.return_value = {"Errors": []}
+    many_keys = [f"k/{i}" for i in range(1005)]
+    assert S3.delete_files(client=client, bucket_name="bucket", keys=many_keys) == []
+    assert client.delete_objects.call_count == 2
+
     S3.delete_file(client=client, s3_uri="s3://bucket/file")
     client.delete_object.assert_called_once_with(Bucket="bucket", Key="file")
 
@@ -332,19 +364,56 @@ def test_copy_move_contract_and_data_loss_prevention(move):
         client.delete_object.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "method,operation", [(S3.copy_directory, "cp"), (S3.move_directory, "mv")]
-)
-def test_recursive_copy_move(monkeypatch, method, operation):
-    command = Mock()
-    monkeypatch.setattr(S3, "_run_aws_cli_command", command)
+@pytest.mark.parametrize("move", [False, True])
+def test_parallel_recursive_copy_move_and_data_loss_prevention(move):
+    client = Mock()
+    client.get_paginator.return_value.paginate.return_value = [
+        {"Contents": [{"Key": "a/one.txt"}, {"Key": "a/sub/two.txt"}]}
+    ]
+    client.delete_objects.return_value = {"Errors": []}
+    method = S3.move_directory if move else S3.copy_directory
     method(
-        client=Mock(),
+        client=client,
         source_s3_bucket="source",
         source_s3_prefix="a/",
         destination_s3_bucket="dest",
         destination_s3_prefix="b/",
     )
-    command.assert_called_once_with(
-        ["s3", operation, "s3://source/a/", "s3://dest/b/", "--recursive"]
-    )
+    copied = {(call.args[0]["Key"], call.args[1], call.args[2]) for call in client.copy.call_args_list}
+    assert copied == {
+        ("a/one.txt", "dest", "b/one.txt"),
+        ("a/sub/two.txt", "dest", "b/sub/two.txt"),
+    }
+    if move:
+        client.delete_objects.assert_called_once_with(
+            Bucket="source",
+            Delete={"Objects": [{"Key": "a/one.txt"}, {"Key": "a/sub/two.txt"}]},
+        )
+        # Copy failure must never delete any source objects.
+        client.reset_mock()
+        client.get_paginator.return_value.paginate.return_value = [
+            {"Contents": [{"Key": "a/one.txt"}, {"Key": "a/sub/two.txt"}]}
+        ]
+        client.copy.side_effect = RuntimeError("copy failed")
+        with pytest.raises(RuntimeError, match="copy failed"):
+            S3.move_directory(
+                client=client,
+                source_s3_bucket="source",
+                source_s3_prefix="a/",
+                destination_s3_bucket="dest",
+                destination_s3_prefix="b/",
+            )
+        client.delete_objects.assert_not_called()
+        # Delete error after copy raises cleanly.
+        client.copy.side_effect = None
+        client.delete_objects.return_value = {"Errors": [{"Key": "a/one.txt"}]}
+        with pytest.raises(RuntimeError, match="Failed to delete 1 source objects"):
+            S3.move_directory(
+                client=client,
+                source_s3_bucket="source",
+                source_s3_prefix="a/",
+                destination_s3_bucket="dest",
+                destination_s3_prefix="b/",
+            )
+    else:
+        client.delete_objects.assert_not_called()

@@ -1,5 +1,7 @@
 """Multi-file download modal for S3Ranger."""
 
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import os
 import threading
 
@@ -9,11 +11,15 @@ from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
-from textual_fspicker import SelectDirectory
 
 from s3ranger.gateways.s3 import S3
-from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY
+from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress, TransferSnapshot
+from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY, MAX_TRANSFER_WORKERS
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
+from s3ranger.ui.widgets.virtual_list import VirtualFilesPreview
+
+logger = logging.getLogger(__name__)
 
 
 class MultiDownloadModal(ModalScreen[bool]):
@@ -52,12 +58,13 @@ class MultiDownloadModal(ModalScreen[bool]):
         self.selected_objects = selected_objects
         self.download_directory = download_directory
         self.download_directory_warning = download_directory_warning
+        self._active_transfer: TransferProgress | None = None
 
     def compose(self) -> ComposeResult:
         """Compose the modal layout."""
         with Container(id="download-dialog"):
             # Progress widget (hidden by default)
-            yield ProgressWidget(text="Downloading...", id="progress-indicator")
+            yield ProgressWidget(text="Downloading...", cancellable=True, id="progress-indicator")
 
             # Dialog header
             with Container(id="download-dialog-header"):
@@ -69,17 +76,12 @@ class MultiDownloadModal(ModalScreen[bool]):
                 # Files list (scrollable)
                 with Vertical(classes="field-group"):
                     yield Label("Files to Download", classes="field-label")
-                    with VerticalScroll(id="files-list-container", classes="files-list", can_focus=True):
-                        for i, obj in enumerate(self.selected_objects):
-                            file_name = obj.get("key", "Unknown")
-                            file_size = obj.get("size", "")
-                            is_folder = obj.get("is_folder", False)
-                            icon = "📁" if is_folder else "📄"
-                            size_text = f" ({file_size})" if file_size else ""
-                            yield Static(
-                                f"{icon} {file_name}{size_text}",
-                                classes="file-list-item",
-                            )
+                    yield VirtualFilesPreview(
+                        self.selected_objects,
+                        id="files-list-container",
+                        classes="files-list",
+                        can_focus=True,
+                    )
                     yield Label(
                         f"{len(self.s3_paths)} items will be downloaded",
                         classes="field-help",
@@ -185,8 +187,24 @@ class MultiDownloadModal(ModalScreen[bool]):
             download_btn.disabled = not event.value.strip()
 
     def action_cancel(self) -> None:
-        """Cancel the download operation."""
+        """Cancel the download operation (abort active transfer if in progress)."""
+        if self.is_downloading and self._active_transfer is not None:
+            self._active_transfer.cancel()
+            try:
+                self.query_one("#progress-indicator", ProgressWidget).set_text("Cancelling...")
+            except Exception:
+                pass
+            return
         self.dismiss(False)
+
+    def on_progress_widget_cancel_requested(self, _message: ProgressWidget.CancelRequested) -> None:
+        self.action_cancel()
+
+    def _on_transfer_progress(self, snapshot: TransferSnapshot) -> None:
+        try:
+            self.query_one("#progress-indicator", ProgressWidget).update_determinate(snapshot)
+        except Exception:
+            pass
 
     def action_download(self) -> None:
         """Start the download operation."""
@@ -208,49 +226,92 @@ class MultiDownloadModal(ModalScreen[bool]):
                 self.notify(f"Failed to create destination directory: {e}", severity="error")
                 return
 
-        # Start loading and perform download asynchronously
+        known_bytes = sum(
+            obj.get("size_bytes", 0)
+            for obj in self.selected_objects
+            if not obj.get("is_folder", False) and isinstance(obj.get("size_bytes"), int)
+        )
+        app = self.app
+        transfer = TransferProgress(
+            total_bytes=known_bytes,
+            on_update=lambda snap: dispatch_to_ui(app, lambda s=snap: self._on_transfer_progress(s)),
+        )
+        self._active_transfer = transfer
+        try:
+            self.query_one("#progress-indicator", ProgressWidget).reset_indeterminate("Downloading...")
+        except Exception:
+            pass
         self.is_downloading = True
 
         # Use threading to download asynchronously
-        thread = threading.Thread(target=self._download_async, args=(destination,), daemon=True)
+        thread = threading.Thread(
+            target=self._download_async, args=(destination, app, transfer), daemon=True
+        )
         thread.start()
 
-    def _download_async(self, destination: str) -> None:
-        """Asynchronously perform the download operation for multiple files."""
-        total = len(self.s3_paths)
+    def _download_async(
+        self,
+        destination: str,
+        app=None,
+        transfer: TransferProgress | None = None,
+    ) -> None:
+        """Asynchronously download multiple items concurrently with byte progress & cancellation."""
+        target_app = app or self.app
+        items = list(zip(self.s3_paths, self.selected_objects))
+        total = len(items)
+        lock = threading.Lock()
+        completed = 0
         successful = 0
         failed = 0
+        cancelled = False
 
-        for i, (s3_path, obj) in enumerate(zip(self.s3_paths, self.selected_objects)):
+        def download_one(item: tuple[str, dict]) -> None:
+            nonlocal completed, successful, failed, cancelled
+            if transfer is not None and transfer.is_cancelled:
+                cancelled = True
+                return
+            s3_path, obj = item
+            file_name = obj.get("key", "Unknown")
+            ok = False
+            kwargs = {"progress": transfer} if transfer is not None else {}
             try:
-                # Update progress
-                file_name = obj.get("key", "Unknown")
-                progress_text = f"Downloading {i + 1}/{total}: {file_name}"
-                self.app.call_later(lambda t=progress_text: self._update_progress(t))
-
-                # Perform the download
-                is_folder = obj.get("is_folder", False)
-                if is_folder:
-                    S3.download_directory(s3_uri=s3_path, local_dir_path=destination)
+                if obj.get("is_folder", False):
+                    S3.download_directory(s3_uri=s3_path, local_dir_path=destination, **kwargs)
                 else:
-                    S3.download_file(s3_uri=s3_path, local_dir_path=destination)
-
-                successful += 1
-
+                    S3.download_file(s3_uri=s3_path, local_dir_path=destination, **kwargs)
+                ok = True
+            except TransferCancelledError:
+                cancelled = True
+                return
             except Exception as e:
-                failed += 1
-                print(f"Failed to download {s3_path}: {e}")
+                logger.debug("Failed to download %s: %s", s3_path, e)
 
-        # Build completion message
-        if failed == 0:
+            with lock:
+                completed += 1
+                if ok:
+                    successful += 1
+                else:
+                    failed += 1
+                progress_text = f"Downloading {completed}/{total}: {file_name}"
+            dispatch_to_ui(target_app, lambda t=progress_text: self._update_progress(t))
+
+        worker_count = min(MAX_TRANSFER_WORKERS, max(1, total))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(download_one, item) for item in items]
+            for future in futures:
+                future.result()
+
+        if cancelled or (transfer is not None and transfer.is_cancelled):
+            dispatch_to_ui(target_app, self._on_download_cancelled)
+        elif failed == 0:
             message = f"Successfully downloaded {successful} items to {destination}"
-            self.app.call_later(lambda: self._on_download_success(message))
+            dispatch_to_ui(target_app, lambda: self._on_download_success(message))
         elif successful == 0:
             error = Exception(f"All {failed} downloads failed")
-            self.app.call_later(lambda: self._on_download_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_download_error(error))
         else:
             message = f"Downloaded {successful} items, {failed} failed"
-            self.app.call_later(lambda: self._on_download_partial(message))
+            dispatch_to_ui(target_app, lambda: self._on_download_partial(message))
 
     def _update_progress(self, text: str) -> None:
         """Update progress text on the main thread."""
@@ -258,24 +319,35 @@ class MultiDownloadModal(ModalScreen[bool]):
 
     def _on_download_success(self, message: str) -> None:
         """Handle successful download completion."""
+        self._active_transfer = None
         self.is_downloading = False
         self.notify(message, severity="information")
         self.dismiss(True)
 
+    def _on_download_cancelled(self) -> None:
+        """Handle user-cancelled multi-download."""
+        self._active_transfer = None
+        self.is_downloading = False
+        self.notify("Download cancelled", severity="warning")
+
     def _on_download_partial(self, message: str) -> None:
         """Handle partial download completion (some succeeded, some failed)."""
+        self._active_transfer = None
         self.is_downloading = False
         self.notify(message, severity="warning")
         self.dismiss(True)
 
     def _on_download_error(self, error: Exception) -> None:
         """Handle download error."""
+        self._active_transfer = None
         self.is_downloading = False
         self.notify(f"Download failed: {str(error)}", severity="error")
 
     @work
     async def action_file_picker(self) -> None:
         """Open file picker to select destination directory."""
+        from textual_fspicker import SelectDirectory
+
         picker = SelectDirectory(location=self.download_directory)
 
         if path := await self.app.push_screen_wait(picker):

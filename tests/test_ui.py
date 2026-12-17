@@ -82,7 +82,7 @@ async def test_navigation_selection_sort_filter_refresh(monkeypatch):
         assert isinstance(application.screen, HelpModal)
         await pilot.press("escape")
         assert not isinstance(application.screen, HelpModal)
-        assert objects_call.call_count >= 4 and buckets_call.call_count >= 2
+        assert objects_call.call_count == 3 and buckets_call.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -261,6 +261,7 @@ def test_sort_contracts(column):
     assert objects._sort_objects(data, 99, True) == data
     assert objects._get_size_sort_key({}) == (1, 0)
     assert objects._get_size_sort_key({"size": "invalid"}) == (1, 0)
+    assert objects._get_size_sort_key({"size_bytes": 4096, "size": "4.0 KB"}) == (1, 4096)
 
 
 @pytest.mark.parametrize(
@@ -483,3 +484,39 @@ async def test_bucket_pagination_and_filter_abort(monkeypatch):
         application.enable_pagination = False
         buckets._check_scroll_for_pagination()
         application.screen.query_one(ObjectList)._check_scroll_for_pagination()
+
+
+async def test_caching_stale_generation_and_download_skips_refresh(monkeypatch):
+    buckets_call, objects_call = mock_storage(monkeypatch)
+    application = app()
+    async with application.run_test(size=(120, 40)) as pilot:
+        objects = await open_bucket(pilot)
+        buckets = application.screen.query_one(BucketList)
+        assert buckets_call.call_count == 1
+        assert objects_call.call_count == 1
+
+        # Stale generation responses must be ignored.
+        buckets._on_buckets_loaded([{"name": "stale", "region": "us-east-1"}], None, False, generation=-1)
+        buckets._on_buckets_error(RuntimeError("stale"), False, generation=-1)
+        objects._on_objects_loaded([], [], None, False, generation=-1)
+        objects._on_objects_error(RuntimeError("stale"), False, generation=-1)
+        assert [b["name"] for b in buckets.buckets] == ["alpha", "beta"]
+        assert len(objects.objects) == 3
+
+        # Opening MoveScreen reuses cached buckets without another S3 call.
+        move = MoveScreen("alpha", "", [{"key": "notes.txt", "is_folder": False}])
+        application.push_screen(move)
+        await pilot.pause()
+        await wait_until(pilot, lambda: bool(move.query_one(BucketList).buckets))
+        assert buckets_call.call_count == 1
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Download completion clears selection without refetching S3.
+        objects.query_one(ListView).index = 1
+        objects.query_one(ListView).focus()
+        await pilot.press("space", "d")
+        application.screen.dismiss(True)
+        await pilot.pause()
+        assert objects.selected_count == 0
+        assert objects_call.call_count == 1

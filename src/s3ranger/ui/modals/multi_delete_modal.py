@@ -1,5 +1,7 @@
 """Multi-file delete modal for S3Ranger."""
 
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import threading
 
 from textual.app import ComposeResult
@@ -9,7 +11,13 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 from s3ranger.gateways.s3 import S3
+from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress
+from s3ranger.ui.constants import MAX_TRANSFER_WORKERS
+from s3ranger.ui.utils import dispatch_to_ui
 from s3ranger.ui.widgets import ProgressWidget
+from s3ranger.ui.widgets.virtual_list import VirtualFilesPreview
+
+logger = logging.getLogger(__name__)
 
 
 class MultiDeleteModal(ModalScreen[bool]):
@@ -36,12 +44,13 @@ class MultiDeleteModal(ModalScreen[bool]):
         super().__init__()
         self.s3_paths = s3_paths
         self.selected_objects = selected_objects
+        self._active_transfer: TransferProgress | None = None
 
     def compose(self) -> ComposeResult:
         """Compose the modal layout."""
         with Container(id="delete-dialog"):
             # Progress widget (hidden by default)
-            yield ProgressWidget(text="Deleting...", id="progress-indicator")
+            yield ProgressWidget(text="Deleting...", cancellable=True, id="progress-indicator")
 
             # Dialog header
             with Container(id="delete-dialog-header"):
@@ -56,17 +65,12 @@ class MultiDeleteModal(ModalScreen[bool]):
                 # Files list (scrollable)
                 with Vertical(classes="field-group"):
                     yield Label("Items to Delete", classes="field-label")
-                    with VerticalScroll(id="files-list-container", classes="files-list", can_focus=True):
-                        for obj in self.selected_objects:
-                            file_name = obj.get("key", "Unknown")
-                            file_size = obj.get("size", "")
-                            is_folder = obj.get("is_folder", False)
-                            icon = "📁" if is_folder else "📄"
-                            size_text = f" ({file_size})" if file_size else ""
-                            yield Static(
-                                f"{icon} {file_name}{size_text}",
-                                classes="file-list-item",
-                            )
+                    yield VirtualFilesPreview(
+                        self.selected_objects,
+                        id="files-list-container",
+                        classes="files-list",
+                        can_focus=True,
+                    )
                     yield Label(
                         f"{len(self.s3_paths)} items will be permanently deleted from S3",
                         classes="field-help",
@@ -136,8 +140,18 @@ class MultiDeleteModal(ModalScreen[bool]):
             self.action_delete()
 
     def action_cancel(self) -> None:
-        """Cancel the delete operation."""
+        """Cancel the delete operation (abort active delete if in progress)."""
+        if self.is_deleting and self._active_transfer is not None:
+            self._active_transfer.cancel()
+            try:
+                self.query_one("#progress-indicator", ProgressWidget).set_text("Cancelling...")
+            except Exception:
+                pass
+            return
         self.dismiss(False)
+
+    def on_progress_widget_cancel_requested(self, _message: ProgressWidget.CancelRequested) -> None:
+        self.action_cancel()
 
     def action_delete(self) -> None:
         """Start the delete operation."""
@@ -146,48 +160,125 @@ class MultiDeleteModal(ModalScreen[bool]):
             return
 
         # Start loading and perform delete asynchronously
+        transfer = TransferProgress(label="Deleting...")
+        self._active_transfer = transfer
         self.is_deleting = True
 
         # Use threading to delete asynchronously
-        thread = threading.Thread(target=self._delete_async, daemon=True)
+        app = self.app
+        thread = threading.Thread(target=self._delete_async, args=(app, transfer), daemon=True)
         thread.start()
 
-    def _delete_async(self) -> None:
-        """Asynchronously perform the delete operation for multiple files."""
+    def _delete_async(self, app=None, transfer: TransferProgress | None = None) -> None:
+        """Asynchronously delete multiple items in parallel, batching same-bucket files."""
+        target_app = app or self.app
         total = len(self.s3_paths)
+        lock = threading.Lock()
+        completed = 0
         successful = 0
         failed = 0
+        cancelled = False
 
-        for i, (s3_path, obj) in enumerate(zip(self.s3_paths, self.selected_objects)):
-            try:
-                # Update progress
-                file_name = obj.get("key", "Unknown")
-                progress_text = f"Deleting {i + 1}/{total}: {file_name}"
-                self.app.call_later(lambda t=progress_text: self._update_progress(t))
+        def report_progress(count_delta: int, ok_delta: int, fail_delta: int, label: str) -> None:
+            nonlocal completed, successful, failed
+            with lock:
+                completed += count_delta
+                successful += ok_delta
+                failed += fail_delta
+                progress_text = f"Deleting {completed}/{total}: {label}"
+            dispatch_to_ui(target_app, lambda t=progress_text: self._update_progress(t))
 
-                # Perform the delete
-                is_folder = obj.get("is_folder", False)
-                if is_folder:
-                    S3.delete_directory(s3_uri=s3_path)
-                else:
-                    S3.delete_file(s3_uri=s3_path)
+        bucket_files: dict[str, list[tuple[str, str, str]]] = {}
+        folder_items: list[tuple[str, str]] = []
+        for s3_path, obj in zip(self.s3_paths, self.selected_objects):
+            file_name = obj.get("key", "Unknown")
+            if obj.get("is_folder", False):
+                folder_items.append((s3_path, file_name))
+            else:
+                bucket, key = S3.resolve_s3_location(s3_path)
+                bucket_files.setdefault(bucket, []).append((s3_path, key, file_name))
 
-                successful += 1
+        tasks = []
+        for s3_path, file_name in folder_items:
+            def delete_folder(path: str = s3_path, name: str = file_name) -> None:
+                nonlocal cancelled
+                if transfer is not None and transfer.is_cancelled:
+                    cancelled = True
+                    return
+                try:
+                    kwargs = {"cancel_event": transfer.cancel_event} if transfer is not None else {}
+                    S3.delete_directory(s3_uri=path, **kwargs)
+                    report_progress(1, 1, 0, name)
+                except TransferCancelledError:
+                    cancelled = True
+                except Exception as e:
+                    logger.debug("Failed to delete %s: %s", path, e)
+                    report_progress(1, 0, 1, name)
 
-            except Exception as e:
-                failed += 1
-                print(f"Failed to delete {s3_path}: {e}")
+            tasks.append(delete_folder)
+
+        for bucket, entries in bucket_files.items():
+            if len(entries) == 1:
+                s3_path, _, file_name = entries[0]
+
+                def delete_single(path: str = s3_path, name: str = file_name) -> None:
+                    nonlocal cancelled
+                    if transfer is not None and transfer.is_cancelled:
+                        cancelled = True
+                        return
+                    try:
+                        S3.delete_file(s3_uri=path)
+                        report_progress(1, 1, 0, name)
+                    except Exception as e:
+                        logger.debug("Failed to delete %s: %s", path, e)
+                        report_progress(1, 0, 1, name)
+
+                tasks.append(delete_single)
+            else:
+                keys = [entry[1] for entry in entries]
+                label = entries[-1][2]
+
+                def delete_batch(
+                    bkt: str = bucket,
+                    key_list: list[str] = keys,
+                    last_name: str = label,
+                ) -> None:
+                    nonlocal cancelled
+                    if transfer is not None and transfer.is_cancelled:
+                        cancelled = True
+                        return
+                    try:
+                        kwargs = {"cancel_event": transfer.cancel_event} if transfer is not None else {}
+                        errors = S3.delete_files(bucket_name=bkt, keys=key_list, **kwargs)
+                        err_count = len(errors)
+                        ok_count = len(key_list) - err_count
+                        report_progress(len(key_list), ok_count, err_count, last_name)
+                    except TransferCancelledError:
+                        cancelled = True
+                    except Exception as e:
+                        logger.debug("Failed batch delete in %s: %s", bkt, e)
+                        report_progress(len(key_list), 0, len(key_list), last_name)
+
+                tasks.append(delete_batch)
+
+        worker_count = min(MAX_TRANSFER_WORKERS, max(1, len(tasks)))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(task) for task in tasks]
+            for future in futures:
+                future.result()
 
         # Build completion message
-        if failed == 0:
+        if cancelled or (transfer is not None and transfer.is_cancelled):
+            dispatch_to_ui(target_app, self._on_delete_cancelled)
+        elif failed == 0:
             message = f"Successfully deleted {successful} items"
-            self.app.call_later(lambda: self._on_delete_success(message))
+            dispatch_to_ui(target_app, lambda: self._on_delete_success(message))
         elif successful == 0:
             error = Exception(f"All {failed} deletions failed")
-            self.app.call_later(lambda: self._on_delete_error(error))
+            dispatch_to_ui(target_app, lambda: self._on_delete_error(error))
         else:
             message = f"Deleted {successful} items, {failed} failed"
-            self.app.call_later(lambda: self._on_delete_partial(message))
+            dispatch_to_ui(target_app, lambda: self._on_delete_partial(message))
 
     def _update_progress(self, text: str) -> None:
         """Update progress text on the main thread."""
@@ -195,17 +286,26 @@ class MultiDeleteModal(ModalScreen[bool]):
 
     def _on_delete_success(self, message: str) -> None:
         """Handle successful delete completion."""
+        self._active_transfer = None
         self.is_deleting = False
         self.notify(message, severity="information")
         self.dismiss(True)
 
+    def _on_delete_cancelled(self) -> None:
+        """Handle user-cancelled multi-delete."""
+        self._active_transfer = None
+        self.is_deleting = False
+        self.notify("Delete cancelled", severity="warning")
+
     def _on_delete_partial(self, message: str) -> None:
         """Handle partial delete completion (some succeeded, some failed)."""
+        self._active_transfer = None
         self.is_deleting = False
         self.notify(message, severity="warning")
         self.dismiss(True)
 
     def _on_delete_error(self, error: Exception) -> None:
         """Handle delete error."""
+        self._active_transfer = None
         self.is_deleting = False
         self.notify(f"Delete failed: {str(error)}", severity="error")

@@ -5,25 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.4.0] - 2026-10-15
+## [1.5.0] - 2026-12-17
+
+### Added
+
+- Contextual footer (`ContextualFooter`) that adapts key hints between browse and selection modes with overflow indicators
+- Contextual actions popup menu (`a`) listing valid actions for the current selection or focused item
+- Object filter and prefix jump bar (`Ctrl+f`) supporting live local substring filtering, server-side prefix search, and direct jumps to `s3://bucket/prefix` or path prefixes
+- Copy URL modal (`y`) to copy `s3://` URIs, HTTPS URLs, or generate time-limited presigned URLs
+- Object info modal (`i`) to inspect object properties (size, ETag, storage class, content type, last modified) and view, add, edit, or remove custom metadata and S3 object tags
+- Live AWS profile, region, custom endpoint, and theme switcher (`Ctrl+g`) with optional config persistence, plus Textual Command Palette (`Ctrl+p`) integration
+- Determinate byte-level transfer progress bars with throughput speed, ETA, and `Esc`/button cancellation across downloads, uploads, copies, and moves
+- High-scale performance and stress-test suite (`pytest -m stress`) guarding startup latency, 10,000-object virtualization, large-file preview search, S3 pipelining, cache concurrency, and navigation races
+
+### Changed
+
+- Replaced per-row DOM widget trees in the bucket list, object list, and bulk download/delete modals with O(1) line-API virtualized list views (`0` child DOM widgets, dirty-line repaints, cached theme palettes)
+- Added thread-safe in-memory TTL LRU listing cache (`S3ListingCache`, 120s TTL, 256 entries), cached pre-transformed UI objects, raised default page sizes to 1,000 for buckets and objects, and added background next-page prefetching
+- Reused a shared `boto3` S3 client (`max_pool_connections=64`), increased parallel transfer concurrency (`MAX_TRANSFER_WORKERS=16`), pipelined directory downloads/copies/deletes/uploads starting from page 1, and added zero-`HEAD` fast paths for small-file directory downloads (`< 8 MiB`) and copies (`< 5 GiB`)
+- Improved startup latency and responsiveness by switching config reads to stdlib `tomllib`, lazily loading `boto3`, the Textual app, file picker, and secondary modals, removing the unused `awscli` runtime dependency, offloading preview indexing to a worker thread with O(1)-allocation substring search, and using O(1) `frozenset` conflict checks in the rename modal
+
+## [1.4.0] - 2026-10-16
 
 ### Added
 
 - Read-only preview of text files smaller than 10 MB, with scrolling and case-insensitive search
 - Preview one file selected with `Space` by pressing `p`, preserving the selection and list position when closing
 - Support for approved text, data, configuration, and source-code extensions, with UTF-8 and BOM-marked UTF-16 decoding
+- GitHub Actions workflow (`publish.yml`) to build, validate, and publish release wheels to TestPyPI and PyPI
+- Comprehensive automated test suite covering unit tests, 49 visual SVG snapshots across terminal sizes and themes, Docker RustFS integration tests, and a 90% line/branch coverage gate
 
 ### Fixed
 
-- Unsupported extensions and binary content are rejected instead of displaying a hex dump
-- Pressing Enter, F3, or Shift+F3 with an empty search query preserves focus; `Ctrl+f` focuses the preview search field
+- Unsupported extensions and binary content are rejected in preview instead of displaying a hex dump
+- Pressing `Enter`, `F3`, or `Shift+F3` with an empty search query preserves focus; `Ctrl+f` focuses the preview search field
+- Fixed `s3://` URI parsing so object keys containing `#` or `?` are preserved intact instead of truncated
 
 ## [1.3.0] - 2026-01-18
 
 ### Added
 
-- Copy and move functionality for files and folders within the same bucket or across different S3 buckets
-- Interactive destination selection interface for copy/move operations
+- Copy (`c`) and move (`m`) functionality for files and folders within the same bucket or across different S3 buckets
+- Interactive destination selection screen (`MoveScreen`) for choosing the target bucket and prefix during copy/move operations
+- Progress modal indicator during copy and move operations
 
 ## [1.2.1] - 2025-12-28
 
@@ -37,30 +61,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed crash when opening file picker in download modal if `~/Downloads/` doesn't exist
 
-## [1.2.0] - 2025-12-22
-
-### Changed
-
-- Simplified credential handling: `--aws-access-key-id`, `--aws-secret-access-key`, and `--aws-session-token` are now only supported via CLI arguments (no longer supported in config file)
-- Updated credential priority order for clarity and predictability
+## [1.2.0] - 2025-12-27
 
 ### Added
 
+- Multi-select checkboxes (`Space`) in the object list with action gating based on selection count
+- Multi-file download modal and multi-file delete modal for batch operations within the same prefix
 - Pagination for bucket list (250 buckets per page) and object list (25 objects per page)
 - Infinite scroll: more items load automatically as you scroll down using mouse or arrow keys
+- Server-side bucket filtering when bucket pagination is enabled
+- Toggle pagination on or off via config file (`enable_pagination`), `s3ranger configure`, or CLI flags (`--enable-pagination` / `--disable-pagination`)
+- Updated keybindings documentation in the Help modal
+
+### Changed
+
+- Simplified credential handling: `--aws-access-key-id`, `--aws-secret-access-key`, and `--aws-session-token` are now only supported via CLI arguments (no longer supported in `~/.s3ranger.config`, which relies on AWS profiles)
+- Updated credential priority order for clarity and predictability, falling back to `boto3`'s default credential resolution chain when no CLI credentials or profile are configured
+
+### Fixed
+
+- Fixed actions being applied to the focused object instead of selected objects
+- Fixed pagination not triggering when scrolling with the mouse
 
 ## [1.1.0] - 2025-08-23
 
 ### Added
 
-- Sorting functionality added for object_list - users can now sort objects by name, size, and modification date
+- Sorting functionality for the object list (`Ctrl+s` sort overlay) — sort objects by name, type, modification date, and size in ascending or descending order
+
+### Fixed
+
+- Fixed sorting by file size not ordering objects accurately
 
 ## [1.0.0] - 2025-08-17
 
 ### Initial Release
 
 - Terminal-based user interface for browsing and managing AWS S3 buckets and objects
-- Browse S3 buckets and navigate through object hierarchies
-- Upload, download, delete, and rename S3 objects
-- Support for custom AWS endpoints
-- Multiple UI themes (Dracula, GitHub Dark, Sepia, Solarized)
+- Browse S3 buckets with live filtering and navigate through object hierarchies with calculated folder sizes
+- Upload, download, delete, and rename S3 files and folders with animated progress indicators
+- Support for custom AWS endpoints (displayed in the title bar), AWS profiles, and explicit credentials
+- Persistent configuration via `~/.s3ranger.config` and `s3ranger configure`, plus `--version` CLI flag and Help modal (`Ctrl+h` / `F1`)
+- Multiple UI themes (GitHub Dark, Dracula, Solarized, Sepia)
+
+[1.5.0]: https://github.com/Sharashchandra/s3ranger/compare/b456903...v1.5.0
+[1.4.0]: https://github.com/Sharashchandra/s3ranger/compare/v1.3.0...b456903
+[1.3.0]: https://github.com/Sharashchandra/s3ranger/compare/v1.2.1...v1.3.0
+[1.2.1]: https://github.com/Sharashchandra/s3ranger/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/Sharashchandra/s3ranger/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/Sharashchandra/s3ranger/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/Sharashchandra/s3ranger/releases/tag/v1.0.0
