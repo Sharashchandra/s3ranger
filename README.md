@@ -12,20 +12,24 @@ A terminal-based user interface for browsing and managing AWS S3 buckets and obj
 
 ## Features
 
-- **Browse S3 buckets and objects** with an intuitive file manager interface
-- **Navigate folder structures** seamlessly
-- **Upload files and directories** to S3
-- **Download files and directories** from S3
-- **Preview selected text files smaller than 10 MB** with scrolling and search
+- **Browse S3 buckets and objects** with an intuitive, virtualized file manager interface built for large buckets
+- **Navigate folder structures** seamlessly with live object filtering and direct prefix/`s3://` jumping (`Ctrl+f`)
+- **Upload and download files and directories** with parallel/pipelined transfers, determinate progress bars (speed & ETA), and `Esc` cancellation
+- **Multi-select batch operations** (`Space` / `Ctrl+a`) for downloading and deleting multiple files at once
+- **Preview selected text files smaller than 10 MB** with scrolling and fast case-insensitive search
 - **Copy and move files and folders** within the same bucket or across different S3 buckets
+- **Copy S3 URIs, HTTPS URLs, and presigned URLs** (`y`)
+- **Inspect and edit object metadata, properties, and tags** (`i`)
+- **Contextual footer and actions popup menu** (`a`) adapting to browse and selection modes
 - **Delete objects and folders** with confirmation prompts
 - **Rename files and folders** with conflict detection
-- **Filter and search** through buckets
+- **Filter and search** through buckets and object prefixes
 - **Sort objects** by name, type, modification date, or size
-- **Lazy loading with pagination** - buckets and objects load progressively as you scroll
+- **Lazy loading with pagination & prefetching** - buckets and objects load progressively (1,000 per page) with in-memory TTL caching and next-page prefetch
+- **Live profile, region, endpoint, and theme switching** (`Ctrl+g` and `Ctrl+p` command palette) without restarting
 - **Multiple themes** (GitHub Dark, Dracula, Solarized, Sepia)
 - **Flexible configuration** via CLI arguments or config files
-- **Multiple authentication methods** (AWS profiles, CLI access keys)
+- **Multiple authentication methods** (AWS profiles, CLI access keys, boto3 credential chain)
 - **S3-compatible services** support (LocalStack, MinIO, etc.)
 
 ## Installation
@@ -213,17 +217,21 @@ s3ranger configure
 | `Ctrl+a` | Select all files/folders in the current prefix |
 | `Esc`    | Deselect all selections                        |
 | `Ctrl+r` | Refresh current view                           |
-| `Ctrl+f` | Filter/search                                  |
+| `Ctrl+f` | Filter buckets or filter/jump object prefix    |
 | `Ctrl+s` | Sort objects (by name, type, date, size)       |
+| `Ctrl+g` | Switch AWS profile, region, endpoint, or theme |
 | `Ctrl+h` | Show help modal                                |
 | `Ctrl+q` | Quit application                               |
 | `Ctrl+p` | Open command palette                           |
+| `a`      | Open contextual actions menu                   |
 | `u`      | Upload file/folder                             |
-| `d`      | Download selected item                         |
+| `d`      | Download selected item(s)                      |
 | `p`      | Preview one selected text file smaller than 10 MB |
 | `c`      | Copy selected item(s)                          |
 | `m`      | Move selected item(s)                          |
-| `Delete` | Delete selected item                           |
+| `y`      | Copy S3 URI, HTTPS URL, or presigned URL       |
+| `i`      | Inspect/edit object metadata, properties, and tags |
+| `Delete` | Delete selected item(s)                        |
 | `Ctrl+k` | Rename selected item                           |
 | `F1`     | Help                                           |
 
@@ -373,8 +381,8 @@ s3ranger configure
 
 s3ranger uses lazy loading with pagination to handle large numbers of buckets and objects efficiently:
 
-- **Bucket list**: Loads 250 buckets at a time
-- **Object list**: Loads 25 objects at a time
+- **Bucket list**: Loads 1,000 buckets at a time
+- **Object list**: Loads 1,000 objects at a time with background next-page prefetching and in-memory TTL caching
 
 As you scroll down using the mouse or arrow keys, more items are automatically loaded. This ensures fast initial load times even when you have hundreds of buckets or thousands of objects.
 
