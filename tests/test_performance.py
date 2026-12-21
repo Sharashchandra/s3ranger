@@ -8,10 +8,11 @@ from unittest.mock import Mock
 import pytest
 from textual.app import App, ComposeResult
 from textual.events import Click, Leave, MouseMove
-from textual.widgets import ListView
+from textual.widgets import Button, ListView
 
+from s3ranger.credentials import list_available_aws_profiles
 from s3ranger.gateways import s3 as s3_mod
-from s3ranger.gateways.cache import S3ListingCache
+from s3ranger.gateways.cache import S3ListingCache, listing_cache
 from s3ranger.gateways.s3 import (
     S3,
     S3_DELETE_BATCH_SIZE,
@@ -23,15 +24,19 @@ from s3ranger.gateways.s3 import (
 from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress
 from s3ranger.ui.modals.multi_delete_modal import MultiDeleteModal
 from s3ranger.ui.modals.multi_download_modal import MultiDownloadModal
+from s3ranger.ui.modals.object_info_modal import ObjectInfoModal
 from s3ranger.ui.modals.preview_modal import PreviewModal
 from s3ranger.ui.widgets.bucket_list import BucketItem, BucketList
 from s3ranger.ui.widgets.object_list import ObjectItem, ObjectList
 from s3ranger.ui.widgets.virtual_list import (
     VirtualBucketListView,
     VirtualFilesPreview,
+    VirtualListView,
     VirtualObjectListView,
     _append_cell,
     _crop_cells,
+    _fast_cell_len,
+    _prefixed_name_cell_len,
     _wrap_plain,
     _wrap_text_to_width,
 )
@@ -76,16 +81,21 @@ def test_prefetch_cache_lru_ttl_and_invalidation(monkeypatch):
     now[0] = 120.0
     assert cache.pop_prefetched_bucket_page("t3") is None  # expired
 
-    # Object page prefetch: miss, hit, LRU eviction, TTL expiry, prefix/bucket invalidation
+    # Object page prefetch: miss, peek without eviction, hit, LRU eviction, TTL expiry, invalidation
     now[0] = 200.0
+    assert cache.get_prefetched_page("b", "p/", "t1") is None
     assert cache.pop_prefetched_page("b", "p/", "t1") is None
     cache.set_prefetched_page("b", "p/", "t1", {"files": [1], "folders": [], "continuation_token": None})
     cache.set_prefetched_page("b", "p/", "t2", {"files": [2], "folders": [], "continuation_token": None})
+    # Non-destructive get_prefetched_page returns value and refreshes LRU without evicting
+    assert cache.get_prefetched_page("b", "p/", "t2")["files"] == [2]
+    assert cache.get_prefetched_page("b", "p/", "t2")["files"] == [2]
     cache.set_prefetched_page("b", "p/", "t3", {"files": [3], "folders": [], "continuation_token": None})
     assert cache.pop_prefetched_page("b", "p/", "t1") is None  # evicted
     assert cache.pop_prefetched_page("b", "p/", "t2")["files"] == [2]
     now[0] = 220.0
-    assert cache.pop_prefetched_page("b", "p/", "t3") is None  # expired
+    assert cache.get_prefetched_page("b", "p/", "t3") is None  # expired and cleaned up
+    assert cache.pop_prefetched_page("b", "p/", "t3") is None
 
     now[0] = 300.0
     cache.set_prefetched_page("b", "sub/", "t4", {"files": [], "folders": [], "continuation_token": None})
@@ -490,3 +500,328 @@ async def test_legacy_item_widgets_remain_composable():
         item.update_object({"key": "docs", "is_folder": True, "type": "dir", "modified": "", "size": ""}, selected=True)
         item.update_object({"key": "..", "is_folder": True, "type": "dir", "modified": "", "size": ""}, selected=False)
         assert item.can_select is False
+
+
+def test_fast_cell_helpers_and_base_virtual_list_geometry():
+    """Cover ASCII/icon/Unicode cell helpers and base VirtualListView geometry paths."""
+    assert _fast_cell_len("report.csv") == 10
+    assert _fast_cell_len("日本語") == 6
+    assert _prefixed_name_cell_len("notes.txt", False) == 12
+    assert _prefixed_name_cell_len("folder", True) == 9
+    assert _prefixed_name_cell_len("日本語.txt", False) == 13
+    assert _prefixed_name_cell_len("日本語", True) == 9
+
+    # Emoji-prefixed ASCII fast paths across tight & ample widths
+    assert _crop_cells("📄 abc.txt", 15) == ("📄 abc.txt", 5)
+    assert _crop_cells("📄 abc.txt", 1) == ("", 1)
+    assert _crop_cells("📄 abc.txt", 2) == ("📄", 0)
+    assert _crop_cells("📄 abc.txt", 5) == ("📄 ab", 0)
+    assert _crop_cells("📁 docs", 4) == ("📁 d", 0)
+    # Emoji-prefixed Unicode falls back to cell_len loop
+    cropped, pad = _crop_cells("📄 日本語", 5)
+    assert cropped == "📄 日" and pad == 0
+
+    class DummyVirtualList(VirtualListView):
+        def _measure_row_height(self, item, width, compact):
+            return item.get("h", 1)
+
+    v = DummyVirtualList()
+    assert v._content_width() == 80
+    v._items = []
+    v._rebuild_geometry()
+    assert v.is_uniform_height is True
+    assert v._total_height == 0
+    v._items = [{"h": 3}, {"h": 3}]
+    v._rebuild_geometry()
+    assert v.is_uniform_height is True
+    assert v._total_height == 6
+    v._items = [{"h": 3}, {"h": 5}]
+    v._rebuild_geometry()
+    assert v.is_uniform_height is False
+    assert v._total_height == 8
+    assert v._row_offsets == [0, 3, 8]
+
+
+def test_extended_listing_cache_filter_info_and_preview(monkeypatch):
+    """Verify TTL/LRU/byte-cap semantics and invalidation for filter, object info, and preview caches."""
+    now = [100.0]
+    monkeypatch.setattr("s3ranger.gateways.cache.time.monotonic", lambda: now[0])
+
+    cache = S3ListingCache(
+        max_entries=2,
+        ttl_seconds=10.0,
+        filter_max_entries=2,
+        object_info_max_entries=2,
+        preview_max_entries=2,
+        preview_max_bytes=100,
+    )
+
+    # Filter result cache: miss, hit, LRU eviction, TTL expiry, prefix invalidation
+    assert cache.get_filter_result("b1", "p/", "*.csv", folders_only=False) is None
+    cache.set_filter_result("b1", "p/", "q1", folders_only=False, value={"id": 1})
+    cache.set_filter_result("b1", "p/", "q2", folders_only=False, value={"id": 2})
+    assert cache.get_filter_result("b1", "p/", "q1", folders_only=False) == {"id": 1}
+    cache.set_filter_result("b1", "p/", "q3", folders_only=False, value={"id": 3})
+    assert cache.get_filter_result("b1", "p/", "q2", folders_only=False) is None
+    assert cache.get_filter_result("b1", "p/", "q1", folders_only=False) == {"id": 1}
+
+    # Object info cache: miss, hit, LRU eviction, invalidate_object, invalidate_prefix
+    assert cache.get_object_info("b1", "p/a.txt") is None
+    cache.set_object_info("b1", "p/a.txt", ("meta1", {}, None))
+    cache.set_object_info("b1", "p/b.txt", ("meta2", {}, None))
+    assert cache.get_object_info("b1", "p/a.txt") == ("meta1", {}, None)
+    cache.set_object_info("b1", "p/c.txt", ("meta3", {}, None))
+    assert cache.get_object_info("b1", "p/b.txt") is None
+    cache.invalidate_object("b1", "p/a.txt")
+    assert cache.get_object_info("b1", "p/a.txt") is None
+
+    # Preview cache: zero/oversized skip, overwrite, byte-cap eviction, entry-cap eviction, invalidate_object
+    cache.set_preview("b1", "zero.txt", ("", "Text", "", [0]), size_bytes=0)
+    cache.set_preview("b1", "huge.txt", ("x", "Text", "x", [0]), size_bytes=101)
+    assert cache.get_preview("b1", "zero.txt") is None
+    assert cache.get_preview("b1", "huge.txt") is None
+
+    cache.set_preview("b1", "p/f1.txt", ("v1", "Text", "v1", [0]), size_bytes=40)
+    cache.set_preview("b1", "p/f1.txt", ("v2", "Text", "v2", [0]), size_bytes=50)
+    assert cache.get_preview("b1", "p/f1.txt")[0] == "v2"
+    assert cache._preview_bytes == 50
+
+    # Adding 60 bytes exceeds 100-byte cap -> evicts p/f1.txt
+    cache.set_preview("b1", "p/f2.txt", ("v3", "Text", "v3", [0]), size_bytes=60)
+    assert cache.get_preview("b1", "p/f1.txt") is None
+    assert cache.get_preview("b1", "p/f2.txt")[0] == "v3"
+    assert cache._preview_bytes == 60
+
+    # Adding two 20-byte items hits entry cap (2) -> evicts p/f2.txt
+    cache.set_preview("b1", "p/f3.txt", ("v4", "Text", "v4", [0]), size_bytes=20)
+    cache.set_preview("b1", "p/f4.txt", ("v5", "Text", "v5", [0]), size_bytes=20)
+    assert cache.get_preview("b1", "p/f2.txt") is None
+    assert cache._preview_bytes == 40
+    cache.invalidate_object("b1", "p/f3.txt")
+    assert cache._preview_bytes == 20
+
+    # Prefix invalidation clears matching object_info, previews, and filter_results
+    cache.set_object_info("b1", "p/keep.txt", ("m", {}, None))
+    cache.invalidate_prefix("b1", "p/")
+    assert cache.get_object_info("b1", "p/keep.txt") is None
+    assert cache.get_preview("b1", "p/f4.txt") is None
+    assert cache._preview_bytes == 0
+    assert cache.get_filter_result("b1", "p/", "q1", folders_only=False) is None
+
+    # TTL expiry for prefetched page, filter result, object info, and preview
+    cache.set_prefetched_page("b1", "", "tok1", {"files": [], "folders": [], "continuation_token": None})
+    cache.set_filter_result("b1", "", "exp", folders_only=False, value={"id": 9})
+    cache.set_object_info("b1", "exp.txt", ("m", {}, None))
+    cache.set_preview("b1", "exp.txt", ("v", "Text", "v", [0]), size_bytes=25)
+    now[0] = 200.0
+    assert cache.pop_prefetched_page("b1", "", "tok1") is None
+    assert cache.get_filter_result("b1", "", "exp", folders_only=False) is None
+    assert cache.get_object_info("b1", "exp.txt") is None
+    assert cache.get_preview("b1", "exp.txt") is None
+    assert cache._preview_bytes == 0
+
+
+def test_list_available_aws_profiles_stat_cache_and_invalidation(tmp_path, monkeypatch):
+    """Verify stat-keyed AWS profile caching avoids re-parsing until files change."""
+    creds = tmp_path / "creds"
+    cfg = tmp_path / "cfg"
+    creds.write_text("[default]\naws_access_key_id=a\n[dev]\naws_access_key_id=b\n")
+    cfg.write_text("[profile prod]\nregion=us-east-1\n")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(cfg))
+
+    import configparser
+
+    orig_read = configparser.ConfigParser.read
+    read_calls = 0
+
+    def counting_read(self, filenames, encoding=None):
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(self, filenames, encoding=encoding)
+
+    monkeypatch.setattr(configparser.ConfigParser, "read", counting_read)
+
+    first = list_available_aws_profiles()
+    assert first == ["default", "dev", "prod"]
+    assert read_calls == 2
+
+    # Second call with unchanged files hits stat cache (0 ConfigParser.read calls)
+    second = list_available_aws_profiles()
+    assert second == ["default", "dev", "prod"]
+    assert second is not first
+    assert read_calls == 2
+
+    # Modifying config changes size/mtime -> automatically invalidates and re-parses
+    cfg.write_text("[profile prod]\nregion=us-east-1\n[profile staging]\nregion=eu-west-1\n")
+    third = list_available_aws_profiles()
+    assert third == ["default", "dev", "prod", "staging"]
+    assert read_calls == 4
+
+
+async def test_modal_and_filter_caches_avoid_redundant_s3_calls(monkeypatch):
+    """Verify ObjectInfoModal, PreviewModal, and ObjectList filter caches serve repeat requests in 0 S3 calls."""
+    meta_mock = Mock(
+        return_value={
+            "content_length": 42,
+            "content_type": "text/plain",
+            "cache_control": "",
+            "etag": '"abc"',
+            "storage_class": "STANDARD",
+            "metadata": {"author": "alice"},
+        }
+    )
+    tags_mock = Mock(return_value={"env": "prod"})
+    update_meta_mock = Mock()
+    preview_mock = Mock(return_value=b"cached line 1\ncached line 2\n")
+
+    def list_objects(**kw):
+        pfx = kw.get("prefix", "")
+        if pfx == "2026-":
+            return {
+                "files": [{"Key": "2026-report.csv", "Size": 12, "LastModified": DATE}],
+                "folders": [],
+                "continuation_token": None,
+            }
+        return {
+            "files": [
+                {"Key": "alpha_1.txt", "Size": 10, "LastModified": DATE},
+                {"Key": "alpha_2.csv", "Size": 20, "LastModified": DATE},
+                {"Key": "beta_1.txt", "Size": 30, "LastModified": DATE},
+            ],
+            "folders": [{"Prefix": "docs/"}],
+            "continuation_token": "tok-more",
+        }
+
+    obj_mock = Mock(side_effect=list_objects)
+    monkeypatch.setattr(S3, "get_object_metadata", meta_mock)
+    monkeypatch.setattr(S3, "get_object_tags", tags_mock)
+    monkeypatch.setattr(S3, "update_object_metadata", update_meta_mock)
+    monkeypatch.setattr(S3, "read_preview", preview_mock)
+    monkeypatch.setattr(
+        S3,
+        "list_buckets",
+        Mock(
+            return_value={
+                "buckets": [
+                    {"Name": "alpha", "CreationDate": DATE, "BucketRegion": "us-east-1"},
+                    {"Name": "alpha-logs", "CreationDate": DATE, "BucketRegion": "us-east-1"},
+                    {"Name": "beta", "CreationDate": DATE, "BucketRegion": "us-east-1"},
+                ],
+                "continuation_token": None,
+            }
+        ),
+    )
+    monkeypatch.setattr(S3, "list_objects_for_prefix_paginated", obj_mock)
+
+    application = app()
+    async with application.run_test(size=(120, 40)) as pilot:
+        # 1. BucketList incremental narrowing
+        bl = application.screen.query_one(BucketList)
+        await wait_until(pilot, lambda: not bl.is_loading and len(bl.buckets) == 3)
+        bl.filter_text = "alp"
+        assert [b["name"] for b in bl._get_filtered_buckets()] == ["alpha", "alpha-logs"]
+        bl.filter_text = "alpha-"
+        assert [b["name"] for b in bl._get_filtered_buckets()] == ["alpha-logs"]
+
+        # 2. ObjectList incremental local filtering (substring, prefix, suffix, regex) + cached S3 prefix search
+        ol = application.screen.query_one(ObjectList)
+        ol.set_bucket("alpha")
+        await wait_until(pilot, lambda: not ol.is_loading and len(ol.objects) == 4)
+        await wait_until(
+            pilot,
+            lambda: ("alpha", "", "tok-more") not in ol._inflight_prefetches,
+        )
+
+        await pilot.press("ctrl+f")
+        f_in = ol.query_one("#object-filter-input")
+        for query, expected in [
+            ("alp", ["alpha_1.txt", "alpha_2.csv"]),
+            ("alpha_", ["alpha_1.txt", "alpha_2.csv"]),
+            ("^alpha", ["alpha_1.txt", "alpha_2.csv"]),
+            ("*.txt", ["alpha_1.txt", "beta_1.txt"]),
+            ("alpha*txt", ["alpha_1.txt"]),
+        ]:
+            f_in.value = query
+            await pilot.pause()
+            assert [o["key"] for o in ol.objects] == expected
+
+        # Submit ^2026- once (hits S3), escape, then re-submit ^2026- (served from filter cache: 0 S3 calls)
+        f_in.value = "^2026-"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: ol._filter_session is not None and not ol._filter_session.is_scanning,
+        )
+        assert [o["key"] for o in ol.objects] == ["2026-report.csv"]
+        calls_after_first = obj_mock.call_count
+
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("ctrl+f")
+        f_in.value = "^2026-"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert [o["key"] for o in ol.objects] == ["2026-report.csv"]
+        assert obj_mock.call_count == calls_after_first
+
+        # 3. ObjectInfoModal cache hit & invalidation on save
+        info1 = ObjectInfoModal("alpha", "alpha_1.txt")
+        application.push_screen(info1)
+        await application.workers.wait_for_complete()
+        await pilot.pause()
+        assert meta_mock.call_count == 1
+        assert tags_mock.call_count == 1
+        info1.dismiss(False)
+        await pilot.pause()
+
+        info2 = ObjectInfoModal("alpha", "alpha_1.txt")
+        application.push_screen(info2)
+        await application.workers.wait_for_complete()
+        await pilot.pause()
+        assert meta_mock.call_count == 1  # Served from cache!
+        assert tags_mock.call_count == 1
+        # Saving metadata invalidates cache -> 3rd open re-fetches
+        info2.query_one("#save-meta-btn", Button).press()
+        await pilot.pause()
+        await application.workers.wait_for_complete()
+        await pilot.pause()
+        assert update_meta_mock.call_count == 1
+        info2.dismiss(True)
+        await pilot.pause()
+
+        info3 = ObjectInfoModal("alpha", "alpha_1.txt")
+        application.push_screen(info3)
+        await application.workers.wait_for_complete()
+        await pilot.pause()
+        assert meta_mock.call_count == 2
+        info3.dismiss(False)
+        await pilot.pause()
+
+        # 4. PreviewModal cache hit & invalidation
+        prev1 = PreviewModal("alpha", "alpha_1.txt")
+        application.push_screen(prev1)
+        await application.workers.wait_for_complete()
+        await pilot.pause()
+        assert preview_mock.call_count == 1
+        prev1.dismiss(None)
+        await pilot.pause()
+
+        prev2 = PreviewModal("alpha", "alpha_1.txt")
+        application.push_screen(prev2)
+        await application.workers.wait_for_complete()
+        await pilot.pause()
+        assert preview_mock.call_count == 1  # Served from preview cache!
+        prev2.dismiss(None)
+        await pilot.pause()
+
+        listing_cache.invalidate_object("alpha", "alpha_1.txt")
+        prev3 = PreviewModal("alpha", "alpha_1.txt")
+        application.push_screen(prev3)
+        await application.workers.wait_for_complete()
+        await pilot.pause()
+        assert preview_mock.call_count == 2
+        prev3.dismiss(None)
+        await pilot.pause()

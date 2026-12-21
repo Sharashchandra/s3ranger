@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from textual.app import App
 from textual.widgets import Input, ListView, Static, TextArea
 
+from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import PREVIEW_LIMIT, S3
 from s3ranger.ui.modals.preview_modal import PreviewModal, preview_text
 from s3ranger.ui.widgets.object_list import ObjectList
@@ -73,6 +74,7 @@ class PreviewUITests(unittest.IsolatedAsyncioTestCase):
         content = b"first needle\n" + b"line\n" * 50 + b"last NEEDLE\n"
         for size in ((80, 24), (120, 40), (160, 50)):
             for failure in (False, True):
+                listing_cache.clear()
                 with self.subTest(size=size, failure=failure), patch.object(
                     S3,
                     "read_preview",

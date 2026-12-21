@@ -3,6 +3,7 @@
 import asyncio
 from bisect import bisect_right
 import re
+import sys
 
 from rich.cells import cell_len
 from textual import work
@@ -13,6 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Static, TextArea
 from textual.widgets.text_area import Selection
 
+from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import S3
 
 _BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -147,14 +149,29 @@ class PreviewModal(ModalScreen[None]):
     @work(exclusive=True)
     async def load_preview(self) -> None:
         try:
+            cached = listing_cache.get_preview(self.bucket, self.key)
+            if cached is not None:
+                text, mode, text_lower, line_starts = cached
+            else:
 
-            def fetch() -> tuple[str, str, str, list[int]]:
-                text, mode = preview_text(
-                    S3.read_preview(bucket_name=self.bucket, key=self.key)
+                def fetch() -> tuple[str, str, str, list[int]]:
+                    text, mode = preview_text(
+                        S3.read_preview(bucket_name=self.bucket, key=self.key)
+                    )
+                    return text, mode, text.lower(), self._build_line_starts(text)
+
+                text, mode, text_lower, line_starts = await asyncio.to_thread(fetch)
+                size_bytes = (
+                    sys.getsizeof(text)
+                    + sys.getsizeof(text_lower)
+                    + len(line_starts) * 8
                 )
-                return text, mode, text.lower(), self._build_line_starts(text)
-
-            text, mode, text_lower, line_starts = await asyncio.to_thread(fetch)
+                listing_cache.set_preview(
+                    self.bucket,
+                    self.key,
+                    (text, mode, text_lower, line_starts),
+                    size_bytes=size_bytes,
+                )
             self._text = text
             self._text_lower = text_lower
             self._line_starts = line_starts

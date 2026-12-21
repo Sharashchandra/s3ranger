@@ -1,21 +1,29 @@
 """Tests for Phase 2 features: object filter/prefix jump, Copy URL, Inspector, and Live Switcher."""
 
 from datetime import datetime, timezone
+import threading
 from unittest.mock import Mock
 
 import pytest
 from textual.widgets import Button, Checkbox, Input, ListView, Select, Static
 
 from s3ranger import config, credentials
+from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import S3
 from s3ranger.ui.commands import S3RangerCommandProvider
 from s3ranger.ui.modals.copy_url_modal import CopyUrlModal
 from s3ranger.ui.modals.object_info_modal import MAX_S3_OBJECT_TAGS, ObjectInfoModal
 from s3ranger.ui.modals.switcher_modal import SwitcherModal
+from s3ranger.ui.object_filter import (
+    FilterSession,
+    format_compact_count,
+    format_filter_status,
+    parse_filter_query,
+)
 from s3ranger.ui.utils import copy_text_to_clipboard
 from s3ranger.ui.widgets.bucket_list import BucketList
 from s3ranger.ui.widgets.title_bar import TitleBar
-from helpers import app, mock_storage, open_bucket, wait_until
+from helpers import DATE, app, mock_storage, open_bucket, wait_until
 
 
 def test_urls_metadata_tags_and_profile_helpers(tmp_path, monkeypatch):
@@ -113,6 +121,112 @@ def test_urls_metadata_tags_and_profile_helpers(tmp_path, monkeypatch):
     assert run_mock.called
 
 
+def test_object_filter_query_parsing_and_matching():
+    # Empty & caret-only
+    empty = parse_filter_query("   ")
+    assert empty.kind == "empty" and empty.matches_key("anything.txt")
+    assert parse_filter_query("^").kind == "empty"
+
+    # Direct jumps
+    j_s3 = parse_filter_query("s3://bucket/sub/")
+    assert j_s3.kind == "jump_s3" and j_s3.matches_key("x")
+    assert parse_filter_query("/root/sub").kind == "jump_path"
+    assert parse_filter_query("docs/").kind == "jump_path"
+
+    # Explicit & trailing-wildcard pure prefix
+    p1 = parse_filter_query("^Logs-")
+    assert p1.kind == "prefix" and p1.server_prefix == "Logs-" and not p1.needs_client_filter
+    assert p1.matches_key("logs-2026.txt") and not p1.matches_key("2026-logs.txt")
+
+    p2 = parse_filter_query("notes**")
+    assert p2.kind == "prefix" and p2.server_prefix == "notes" and not p2.needs_client_filter
+    assert p2.matches_key("Notes.txt") and not p2.matches_key("my-notes.txt")
+
+    p3 = parse_filter_query("^notes*")
+    assert p3.kind == "prefix" and p3.server_prefix == "notes"
+
+    # Match-all wildcard
+    star = parse_filter_query("**")
+    assert star.kind == "glob" and star.server_prefix == "" and star.matches_key("anything")
+
+    # Fast-path suffix glob (*.parquet)
+    suf = parse_filter_query("*.parquet")
+    assert suf.kind == "glob" and suf.server_prefix == "" and suf.needs_client_filter
+    assert suf.matches_key("data_2026.PARQUET") and not suf.matches_key("data.csv")
+
+    # Prefix pushdown + general glob (2026-*.parquet, report_??.json)
+    g1 = parse_filter_query("2026-*.parquet")
+    assert g1.kind == "glob" and g1.server_prefix == "2026-" and g1.needs_client_filter
+    assert g1.matches_key("2026-03-sales.parquet") and not g1.matches_key("2025-03-sales.parquet")
+
+    g2 = parse_filter_query("report_??.json")
+    assert g2.kind == "glob" and g2.server_prefix == "report_"
+    assert g2.matches_key("report_01.json") and not g2.matches_key("report_001.json")
+
+    # Substring
+    sub = parse_filter_query("invoice")
+    assert sub.kind == "substring" and sub.server_prefix == "" and sub.needs_client_filter
+    assert sub.matches_key("2026_INVOICE_1.pdf") and not sub.matches_key("receipt.pdf")
+
+    # FilterSession & compact count formatting
+    session = FilterSession(query=sub, mode="streaming_scan", generation=1)
+    assert session.match_count == 0
+    assert format_compact_count(42) == "42"
+    assert format_compact_count(1000) == "1k"
+    assert format_compact_count(4500) == "4.5k"
+    assert format_compact_count(2_000_000) == "2M"
+    assert format_compact_count(1_500_000) == "1.5M"
+
+    # format_filter_status across all normal & compact states
+    assert format_filter_status(
+        session=None, filter_text="", parsed=empty, matched=0, total=0, has_more_base=False, compact=False
+    ) == ""
+    assert format_filter_status(
+        session=None, filter_text="docs/", parsed=parse_filter_query("docs/"), matched=0, total=10, has_more_base=True, compact=False
+    ) == "Jump"
+    assert format_filter_status(
+        session=None, filter_text="foo", parsed=sub, matched=2, total=10, has_more_base=False, compact=False
+    ) == "2/10"
+    assert format_filter_status(
+        session=None, filter_text="foo", parsed=sub, matched=2, total=1000, has_more_base=True, compact=True
+    ) == "2/1k+"
+    assert format_filter_status(
+        session=None, filter_text="^foo", parsed=p1, matched=2, total=1000, has_more_base=True, compact=False
+    ) == "2/1k+ loaded"
+    sp_sess = FilterSession(query=p1, mode="server_prefix", generation=1, is_scanning=True)
+    assert format_filter_status(
+        session=sp_sess, filter_text="^Logs-", parsed=p1, matched=0, total=0, has_more_base=True, compact=False
+    ) == "S3: loading…"
+    sp_sess.is_scanning = False
+    sp_sess.has_more = True
+    sp_sess.matched_files = [{"key": "a"}]
+    assert format_filter_status(
+        session=sp_sess, filter_text="^Logs-", parsed=p1, matched=1, total=0, has_more_base=True, compact=True
+    ) == "S3:1+"
+    assert format_filter_status(
+        session=sp_sess, filter_text="^Logs-", parsed=p1, matched=1, total=0, has_more_base=True, compact=False
+    ) == "S3: Logs-* (1+)"
+
+    sc = FilterSession(query=g1, mode="streaming_scan", generation=1, scanned_items=2000, is_scanning=True)
+    assert "Scan…" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=True)
+    assert "Scanning…" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=False)
+    sc.is_scanning = False
+    sc.stopped_by_user = True
+    assert "stopped" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=True)
+    assert "stopped" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=False)
+    sc.stopped_by_user = False
+    sc.capped = True
+    assert "limit" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=True)
+    assert "limit" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=False)
+    sc.capped = False
+    sc.has_more = True
+    assert "+" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=True)
+    assert "2k scanned" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=False)
+    sc.has_more = False
+    assert format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=True) == "0 (2k)"
+    assert "all 2k scanned" in format_filter_status(session=sc, filter_text="", parsed=g1, matched=0, total=0, has_more_base=True, compact=False)
+
+
 async def test_object_filter_and_server_side_prefix_jump(monkeypatch):
     _, objects_call = mock_storage(monkeypatch)
     application = app()
@@ -124,11 +238,15 @@ async def test_object_filter_and_server_side_prefix_jump(monkeypatch):
         assert filter_bar.display is True
         assert filter_input.has_focus
 
-        # Local substring filter
+        # Local substring and glob filters
         filter_input.value = "photo"
         await pilot.pause()
         assert [o["key"] for o in objects.objects] == ["photo.bin"]
         assert "1/3" in str(objects.query_one("#object-filter-status", Static).content)
+
+        filter_input.value = "*.txt"
+        await pilot.pause()
+        assert [o["key"] for o in objects.objects] == ["notes.txt"]
 
         # Enter with all objects loaded focuses the filtered list
         await pilot.press("enter")
@@ -145,6 +263,7 @@ async def test_object_filter_and_server_side_prefix_jump(monkeypatch):
         await pilot.press("ctrl+f")
         filter_input.value = "docs/"
         await pilot.pause()
+        assert str(objects.query_one("#object-filter-status", Static).content) == "Jump"
         await pilot.press("enter")
         await wait_until(pilot, lambda: not objects.is_loading and objects.current_prefix == "docs/")
         assert objects.current_bucket == "alpha"
@@ -175,19 +294,409 @@ async def test_object_filter_and_server_side_prefix_jump(monkeypatch):
         await pilot.press("enter")
         assert objects.current_bucket == "beta"
 
-        # Plain prefix triggers server-side prefix search when has_more_objects=True
+        # Pure prefix query ("notes*") triggers native S3 server-side prefix search when paginated
         objects.has_more_objects = True
         calls_before = objects_call.call_count
-        filter_input.value = "notes"
+        filter_input.value = "notes*"
         await pilot.pause()
+        assert "loaded" in str(objects.query_one("#object-filter-status", Static).content)
         await pilot.press("enter")
-        await wait_until(pilot, lambda: not objects.is_loading and objects_call.call_count > calls_before)
+        await wait_until(
+            pilot,
+            lambda: not objects.is_loading
+            and objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and objects_call.call_count > calls_before,
+        )
         assert objects._server_search_prefix == "notes"
         assert objects_call.call_args.kwargs["prefix"] == "sub/notes"
 
-        # Esc clears server search and restores normal prefix
+        # Editing after server search immediately falls back to local filter and allows new server query
+        await pilot.press("ctrl+f")
+        filter_input.value = "^photo"
+        await pilot.pause()
+        assert objects._filter_session is None
+        calls_before_2 = objects_call.call_count
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: not objects.is_loading
+            and objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and objects_call.call_count > calls_before_2,
+        )
+        assert objects._server_search_prefix == "photo"
+        assert objects_call.call_args.kwargs["prefix"] == "sub/photo"
+
+        # Esc closes server search and restores base prefix in O(1) with ZERO extra S3 calls
+        calls_before_esc = objects_call.call_count
         await pilot.press("escape")
-        await wait_until(pilot, lambda: not objects.is_loading and objects._server_search_prefix == "")
+        await pilot.pause()
+        assert objects._filter_session is None
+        assert objects._server_search_prefix == ""
+        assert objects_call.call_count == calls_before_esc
+
+
+async def test_paginated_streaming_scan_pushdown_resume_cancel_and_bugfixes(monkeypatch):
+    """End-to-end tests for Issue #67: streaming scan, prefix pushdown, resume, cancel, delete & Ctrl+r."""
+    monkeypatch.setattr("s3ranger.ui.widgets.object_list.OBJECT_FILTER_SCAN_MAX_PAGES", 2)
+    monkeypatch.setattr("s3ranger.ui.widgets.object_list.OBJECT_FILTER_SCAN_MATCH_BATCH", 10)
+    monkeypatch.setattr("s3ranger.ui.widgets.object_list.OBJECT_FILTER_MAX_MATCHES", 5)
+
+    buckets_mock = Mock(
+        return_value={
+            "buckets": [{"Name": "big", "CreationDate": DATE, "BucketRegion": "us-east-1"}],
+            "continuation_token": None,
+        }
+    )
+
+    pages: dict[tuple[str, str | None], dict] = {
+        # Base prefix "sub/" pages (page 1..4)
+        ("sub/", None): {
+            "folders": [{"Prefix": "sub/dir_match/"}, {"Prefix": "sub/other_dir/"}],
+            "files": [
+                {"Key": f"sub/item_{i:02d}.txt", "Size": 10 + i, "LastModified": DATE}
+                for i in range(30)
+            ]
+            + [{"Key": "sub/2026-01-report.parquet", "Size": 100, "LastModified": DATE}],
+            "continuation_token": "tok-2",
+        },
+        ("sub/", "tok-2"): {
+            "folders": [{"Prefix": "sub/match_p2/"}],
+            "files": [
+                {"Key": "sub/2026-02-report.parquet", "Size": 200, "LastModified": DATE},
+                {"Key": "sub/noise_2.txt", "Size": 5, "LastModified": DATE},
+            ],
+            "continuation_token": "tok-3",
+        },
+        ("sub/", "tok-3"): {
+            "folders": [],
+            "files": [
+                {"Key": "sub/noise_3.txt", "Size": 5, "LastModified": DATE},
+            ],
+            "continuation_token": "tok-4",
+        },
+        ("sub/", "tok-4"): {
+            "folders": [],
+            "files": [
+                {"Key": "sub/2026-04-report.parquet", "Size": 400, "LastModified": DATE},
+            ],
+            "continuation_token": None,
+        },
+        # Prefix pushdown "sub/2026-" (hybrid glob + pure prefix; 30+ items on page 1 so max_scroll_y > 0)
+        ("sub/2026-", None): {
+            "folders": [{"Prefix": "sub/2026-dir/"}],
+            "files": [
+                {"Key": "sub/2026-01-report.parquet", "Size": 100, "LastModified": DATE},
+                *[
+                    {"Key": f"sub/2026-01-notes-{i:02d}.txt", "Size": 50 + i, "LastModified": DATE}
+                    for i in range(30)
+                ],
+            ],
+            "continuation_token": "pfx-2",
+        },
+        ("sub/2026-", "pfx-2"): {
+            "folders": [],
+            "files": [
+                {"Key": "sub/2026-02-report.parquet", "Size": 200, "LastModified": DATE},
+            ],
+            "continuation_token": None,
+        },
+    }
+
+    s3_mock = Mock(
+        side_effect=lambda **kw: pages.get(
+            (kw.get("prefix", ""), kw.get("continuation_token")),
+            {"folders": [], "files": [], "continuation_token": None},
+        )
+    )
+    monkeypatch.setattr(S3, "list_buckets", buckets_mock)
+    monkeypatch.setattr(S3, "list_objects_for_prefix_paginated", s3_mock)
+
+    application = app()
+    async with application.run_test(size=(120, 40)) as pilot:
+        objects = application.screen.query_one("ObjectList")
+        objects.jump_to_s3_path("big", "sub/")
+        await wait_until(pilot, lambda: not objects.is_loading and len(objects.objects) == 34)
+        # Wait for background prefetch of tok-2 so streaming scan exercises get_prefetched_page!
+        await wait_until(
+            pilot,
+            lambda: ("big", "sub/", "tok-2") not in objects._inflight_prefetches
+            and listing_cache.get_prefetched_page("big", "sub/", "tok-2") is not None,
+        )
+
+        # 1. Sparse local filter on paginated prefix shows honest "+ loaded" badge and does NOT auto-paginate
+        await pilot.press("ctrl+f")
+        filter_input = objects.query_one("#object-filter-input", Input)
+        calls_before_local = s3_mock.call_count
+        filter_input.value = "*.parquet"
+        await pilot.pause()
+        objects._check_scroll_for_pagination()
+        await pilot.pause()
+        assert s3_mock.call_count == calls_before_local
+        status_text = str(objects.query_one("#object-filter-status", Static).content)
+        assert status_text == "1/33+ loaded"
+
+        # 2. Press Enter -> bounded streaming scan seeds page 1, peeks prefetched tok-2, scans tok-3, pauses at MAX_PAGES=2
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and objects._filter_session.has_more,
+        )
+        session = objects._filter_session
+        assert session.mode == "streaming_scan"
+        assert session.continuation_token == "tok-4"
+        assert [o["key"] for o in objects.objects] == [
+            "..",
+            "2026-01-report.parquet",
+            "2026-02-report.parquet",
+        ]
+        # Base listing must remain untouched at page 1 (33 items)
+        assert len(objects._all_loaded_files) == 31
+        banner = objects.query_one("#object-filter-more-banner", Static)
+        assert banner.display is True
+
+        # Compact status & banner formatting
+        application.set_class(True, "compact")
+        objects._update_filter_status()
+        objects._update_scan_more_banner()
+        assert "+" in str(objects.query_one("#object-filter-status", Static).content)
+        application.set_class(False, "compact")
+        objects._update_filter_status()
+        objects._update_scan_more_banner()
+
+        # 3. Resume via Ctrl+n (and also verify Enter/banner click resume path) -> exhausts tok-4
+        await pilot.press("ctrl+n")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and not objects._filter_session.has_more,
+        )
+        assert [o["key"] for o in objects.objects] == [
+            "..",
+            "2026-01-report.parquet",
+            "2026-02-report.parquet",
+            "2026-04-report.parquet",
+        ]
+        assert banner.display is False
+        assert "all" in str(objects.query_one("#object-filter-status", Static).content)
+
+        # Sorting while FilterSession is active sorts session results, not base list
+        objects._on_sort_selected(0)
+        assert len(objects.objects) == 4
+        objects.sort_column = None
+
+        # 4. Hybrid prefix pushdown + streaming glob ("2026-*.parquet")
+        filter_input.value = "2026-*.parquet"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and not objects._filter_session.has_more,
+        )
+        assert objects._filter_session.query.server_prefix == "2026-"
+        assert [o["key"] for o in objects.objects] == [
+            "..",
+            "2026-01-report.parquet",
+            "2026-02-report.parquet",
+        ]
+        assert "S3:2026-*" in str(objects.query_one("#object-filter-status", Static).content)
+
+        # 5. Pure server prefix pagination + prefetch ("^2026-")
+        filter_input.value = "^2026-"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and objects._filter_session.mode == "server_prefix",
+        )
+        assert objects._filter_session.has_more is True
+        await wait_until(
+            pilot,
+            lambda: ("big", "sub/2026-", "pfx-2") not in objects._inflight_prefetches
+            and listing_cache.get_prefetched_page("big", "sub/2026-", "pfx-2") is not None,
+        )
+        objects._load_more_server_prefix_objects()
+        await pilot.pause()
+        assert objects._filter_session.has_more is False
+        assert len(objects.objects) == 34  # .. + 1 folder + 31 page-1 files + 1 page-2 file
+
+        # 6. Deleting a single filtered item must NOT navigate up to parent folder!
+        objects.query_one(ListView).index = 2
+        objects.query_one(ListView).focus()
+        await pilot.press("space", "delete")
+        application.screen.dismiss(True)
+        await wait_until(pilot, lambda: not objects.is_loading)
+        await pilot.pause()
+        assert objects.current_prefix == "sub/"
+
+        # 7. Two-stage Esc during an active scan: 1st Esc stops keeping matches, resume works, 2nd Esc closes
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def blocking_s3(**kw):
+            if kw.get("continuation_token") == "tok-3":
+                entered.set()
+                gate.wait(timeout=2.0)
+            return pages.get(
+                (kw.get("prefix", ""), kw.get("continuation_token")),
+                {"folders": [], "files": [], "continuation_token": None},
+            )
+
+        s3_mock.side_effect = blocking_s3
+        await pilot.press("ctrl+f")
+        filter_input.value = "match"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(pilot, lambda: entered.is_set())
+        # First Esc stops active scan without closing bar or losing matches
+        await pilot.press("escape")
+        await pilot.pause()
+        gate.set()
+        assert objects._filter_session is not None
+        assert objects._filter_session.stopped_by_user is True
+        assert "stopped" in str(objects.query_one("#object-filter-status", Static).content)
+        # Clicking scan-more banner resumes stopped scan with a fresh cancel_event!
+        s3_mock.side_effect = lambda **kw: pages.get(
+            (kw.get("prefix", ""), kw.get("continuation_token")),
+            {"folders": [], "files": [], "continuation_token": None},
+        )
+        await pilot.click("#object-filter-more-banner")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning,
+        )
+        # Second Esc closes bar and restores base view with 0 S3 calls
+        calls_before_close = s3_mock.call_count
+        await pilot.press("escape")
+        await pilot.pause()
+        assert objects._filter_session is None
+        assert s3_mock.call_count == calls_before_close
+
+        # 8. Ctrl+r while #object-filter-input has focus refreshes ObjectList (not BucketList)
+        await pilot.press("ctrl+f")
+        assert filter_input.has_focus
+        b_calls = buckets_mock.call_count
+        o_calls = s3_mock.call_count
+        await pilot.press("ctrl+r")
+        await wait_until(pilot, lambda: not objects.is_loading and s3_mock.call_count > o_calls)
+        assert buckets_mock.call_count == b_calls
+
+        # 9. Match cap & error path coverage
+        await pilot.press("ctrl+f")
+        filter_input.value = "item"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning,
+        )
+        assert objects._filter_session.capped is True
+        assert "limit" in str(objects.query_one("#object-filter-status", Static).content)
+
+        # Error branch during server-prefix and streaming-scan sessions
+        s3_mock.side_effect = RuntimeError("throttled")
+        filter_input.value = "^err"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning,
+        )
+        assert objects.is_loading is False
+
+        # Streaming scan error branch & Enter-to-resume + non-prefetch server pagination + stale guards
+        filter_input.value = "2026-*.err"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning,
+        )
+
+        # Resume via Enter in filter input when streaming scan is paused
+        s3_mock.side_effect = lambda **kw: pages.get(
+            (kw.get("prefix", ""), kw.get("continuation_token")),
+            {"folders": [], "files": [], "continuation_token": None},
+        )
+        filter_input.value = "*.parquet"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and objects._filter_session.has_more,
+        )
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and not objects._filter_session.has_more,
+        )
+
+        # Non-prefetch _load_more_server_prefix_objects & scroll-triggered pagination checks
+        listing_cache.clear()
+        filter_input.value = "^2026-"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and objects._filter_session.mode == "server_prefix",
+        )
+        listing_cache.clear()
+        objects._load_more_server_prefix_objects()
+        await wait_until(
+            pilot,
+            lambda: objects._filter_session is not None
+            and not objects._filter_session.is_scanning
+            and not objects._filter_session.has_more,
+        )
+        # Guard no-ops when already exhausted or stale
+        stale = FilterSession(query=parse_filter_query("^stale"), mode="streaming_scan", generation=-1)
+        objects._on_server_prefix_loaded(stale, [], [], None, False)
+        objects._on_streaming_scan_page(stale, [], [], 0, None, False)
+        objects._on_streaming_scan_step_done(stale, None, False)
+        objects._on_filter_session_error(stale, RuntimeError("stale"))
+        objects._load_more_server_prefix_objects()
+        objects._continue_streaming_scan()
+        objects.action_scan_more_matches()
+
+        # Check scroll-triggered pagination on server_prefix and streaming_scan
+        sp_sess = objects._filter_session
+        sp_sess.has_more = True
+        sp_sess.continuation_token = "pfx-2"
+        lv = objects.query_one(ListView)
+        lv.index = len(lv) - 1
+        objects._check_scroll_for_pagination()
+        await wait_until(pilot, lambda: not sp_sess.is_scanning)
+
+        # Streaming scan scroll-triggered resume when viewport overflows and scrolled to bottom
+        sc_sess = FilterSession(
+            query=parse_filter_query("2026-*.parquet"),
+            mode="streaming_scan",
+            generation=objects._filter_generation,
+            has_more=True,
+            continuation_token="pfx-2",
+        )
+        objects._filter_session = sc_sess
+        lv._scroll_to(y=lv.max_scroll_y, animate=False)
+        objects._check_scroll_for_pagination()
+        await wait_until(pilot, lambda: not sc_sess.is_scanning)
 
 
 async def test_copy_url_modal_for_file_and_folder(monkeypatch):
@@ -261,13 +770,21 @@ async def test_object_info_modal_inspect_edit_metadata_and_tags(monkeypatch):
     async with application.run_test(size=(120, 40)) as pilot:
         objects = await open_bucket(pilot)
         view = objects.query_one(ListView)
-        # Folder rejected for inspector
-        view.index = 0
+        # Unselected file is rejected for inspector (must be selected with Space)
+        view.index = 1
         await pilot.press("i")
         assert not isinstance(application.screen, ObjectInfoModal)
 
-        # File opens inspector via cursor fallback
+        # Selected folder is rejected for inspector
+        view.index = 0
+        await pilot.press("space")
+        await pilot.press("i")
+        assert not isinstance(application.screen, ObjectInfoModal)
+        await pilot.press("space")
+
+        # Selected single file opens inspector
         view.index = 1
+        await pilot.press("space")
         await pilot.press("i")
         assert isinstance(application.screen, ObjectInfoModal)
         modal = application.screen
@@ -494,11 +1011,17 @@ async def test_phase2_edge_cases_and_error_branches(monkeypatch, tmp_path):
         await pilot.pause()
         assert objects.query_one("#object-filter-bar").display is False
 
-        # Clearing input while server search is active reloads unfiltered prefix
-        objects._server_search_prefix = "notes"
+        # Clearing input while server search session is active restores unfiltered base list in O(1)
+        objects._filter_session = FilterSession(
+            query=parse_filter_query("^notes"),
+            mode="server_prefix",
+            generation=objects._filter_generation,
+        )
         filter_input.value = ""
         objects.on_input_changed(Input.Changed(filter_input, ""))
-        await wait_until(pilot, lambda: not objects.is_loading and objects._server_search_prefix == "")
+        await pilot.pause()
+        assert objects._filter_session is None
+        assert objects._server_search_prefix == ""
 
         # Multi-select guards for copy_url / inspect_object
         await pilot.press("ctrl+a")
@@ -601,3 +1124,52 @@ async def test_new_modals_have_no_overlapping_or_overflowing_controls(monkeypatc
             assert inp.region.height == 1, f"Oversized input in {kind} {size}: {inp.id} height={inp.region.height}"
 
         await pilot.press("escape")
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40), (160, 50)])
+async def test_object_filter_input_is_not_clipped_across_terminal_sizes(monkeypatch, size):
+    """Filter bar extends full width with Enter button, no shortcut hints, and no clipping."""
+    mock_storage(monkeypatch)
+    application = app()
+    async with application.run_test(size=size) as pilot:
+        objects = await open_bucket(pilot)
+        breadcrumb = objects.query_one("#breadcrumb-bar")
+        header = objects.query_one("#object-list-header")
+        breadcrumb_h = breadcrumb.region.height
+        header_h = header.region.height
+
+        await pilot.press("ctrl+f")
+        await pilot.pause()
+        filter_bar = objects.query_one("#object-filter-bar")
+        filter_input = objects.query_one("#object-filter-input", Input)
+        filter_status = objects.query_one("#object-filter-status", Static)
+        submit_btn = objects.query_one("#object-filter-submit", Button)
+
+        assert filter_bar.display is True
+        assert filter_status.display is False
+        assert submit_btn.display is True
+        assert "Enter:" not in filter_input.placeholder
+        assert "Esc:" not in filter_input.placeholder
+        assert filter_bar.region.height == 3
+        assert filter_input.region.height == 3
+        assert submit_btn.region.height == 3
+        assert filter_bar.content_region.contains_region(filter_input.region), (
+            f"Filter input clipped at {size}: input={filter_input.region} bar={filter_bar.content_region}"
+        )
+        assert filter_bar.content_region.contains_region(submit_btn.region), (
+            f"Enter button clipped at {size}: btn={submit_btn.region} bar={filter_bar.content_region}"
+        )
+        assert submit_btn.region.right == filter_bar.content_region.right
+        assert filter_input.region.right + 1 == submit_btn.region.x
+        assert breadcrumb.region.height == breadcrumb_h
+        assert header.region.height == header_h
+
+        # Clicking the Enter button submits the filter query (mouse workflow)
+        filter_input.value = "docs/"
+        await pilot.pause()
+        assert filter_status.display is True
+        await pilot.click("#object-filter-submit")
+        await wait_until(pilot, lambda: not objects.is_loading and objects.current_prefix == "docs/")
+        assert submit_btn.display is False
+        # Unrelated button press is cleanly ignored
+        objects.on_button_pressed(Button.Pressed(Button("Other", id="other-btn")))

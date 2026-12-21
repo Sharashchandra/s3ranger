@@ -1,7 +1,6 @@
 """Modal for inspecting and editing S3 object properties, metadata, and tags."""
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 
 from textual import work
 from textual.app import ComposeResult
@@ -10,6 +9,7 @@ from textual.containers import Container, Horizontal, ScrollableContainer, Verti
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
+from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import S3
 from s3ranger.ui.utils import build_s3_uri, format_file_size
 
@@ -97,25 +97,38 @@ class ObjectInfoModal(ModalScreen[bool]):
     @work(exclusive=True)
     async def load_object_info(self) -> None:
         def fetch_all() -> tuple[dict, dict[str, str], str | None]:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                meta_future = pool.submit(
-                    S3.get_object_metadata, bucket_name=self.bucket_name, key=self.key
-                )
-                tags_future = pool.submit(
-                    S3.get_object_tags, bucket_name=self.bucket_name, key=self.key
-                )
+            meta_future = S3.submit_background(
+                S3.get_object_metadata, bucket_name=self.bucket_name, key=self.key
+            )
+            tags_future = S3.submit_background(
+                S3.get_object_tags, bucket_name=self.bucket_name, key=self.key
+            )
+            try:
                 meta = meta_future.result()
-                try:
-                    tags = tags_future.result()
-                    tag_err = None
-                except Exception as exc:
-                    tags = {}
-                    tag_err = str(exc)
+            except Exception:
+                tags_future.cancel()
+                raise
+            try:
+                tags = tags_future.result()
+                tag_err = None
+            except Exception as exc:
+                tags = {}
+                tag_err = str(exc)
             return meta, tags, tag_err
 
         status = self.query_one("#info-status", Static)
         try:
-            meta, tags, tag_err = await asyncio.to_thread(fetch_all)
+            cached = listing_cache.get_object_info(self.bucket_name, self.key)
+            if cached is not None:
+                meta, tags, tag_err = cached
+            else:
+                meta, tags, tag_err = await asyncio.to_thread(fetch_all)
+                if tag_err is None:
+                    listing_cache.set_object_info(
+                        self.bucket_name,
+                        self.key,
+                        (meta, dict(tags), None),
+                    )
             self.metadata_info = meta
             self.custom_metadata = dict(meta.get("metadata", {}))
             self.tags = dict(tags)
@@ -249,6 +262,7 @@ class ObjectInfoModal(ModalScreen[bool]):
                 cache_control=cache_control,
                 metadata=dict(self.custom_metadata),
             )
+            listing_cache.invalidate_object(self.bucket_name, self.key)
             self.metadata_updated = True
             status.update("Metadata saved")
             self.notify("Object metadata updated", severity="information")
@@ -267,6 +281,7 @@ class ObjectInfoModal(ModalScreen[bool]):
                 key=self.key,
                 tags=dict(self.tags),
             )
+            listing_cache.invalidate_object(self.bucket_name, self.key)
             status.update("Tags saved")
             self.notify("Object tags updated", severity="information")
         except Exception as error:

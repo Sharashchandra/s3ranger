@@ -57,11 +57,11 @@ class HelpModal(ModalScreen[bool]):
                         yield self._create_keybinding_row("m", "Move selected file/folder to another location")
                         yield self._create_keybinding_row("c", "Copy selected file/folder to another location")
                         yield self._create_keybinding_row("y", "Copy S3 URI, HTTPS URL, or generate Presigned URL")
-                        yield self._create_keybinding_row("i", "Inspect/edit object metadata, properties, and tags")
+                        yield self._create_keybinding_row("i", "Inspect/edit metadata and tags of one selected file")
                         yield self._create_keybinding_row("Delete", "Delete selected file/folder")
                         yield self._create_keybinding_row("Ctrl+k", "Rename selected file/folder")
                         yield self._create_keybinding_row(
-                            "a", "Open contextual actions menu for selected/focused item"
+                            "a", "Open contextual actions menu for selected item(s)"
                         )
 
                 # Selection section
@@ -77,7 +77,8 @@ class HelpModal(ModalScreen[bool]):
                     yield Label("General Controls", classes="help-section-title")
                     with Container(classes="help-keybindings"):
                         yield self._create_keybinding_row("Ctrl+r", "Refresh current view")
-                        yield self._create_keybinding_row("Ctrl+f", "Filter buckets or filter/jump object prefix")
+                        yield self._create_keybinding_row("Ctrl+f", "Filter buckets or filter/scan/jump objects (*, ?, ^prefix)")
+                        yield self._create_keybinding_row("Ctrl+n", "Scan next batch of matches in paginated filter")
                         yield self._create_keybinding_row("Ctrl+s", "Sort objects (by name, type, date, size)")
                         yield self._create_keybinding_row("Ctrl+g", "Switch AWS profile, region, endpoint, or theme")
                         yield self._create_keybinding_row("Ctrl+p", "Open command palette")
