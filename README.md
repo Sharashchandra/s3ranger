@@ -13,7 +13,7 @@ A terminal-based user interface for browsing and managing AWS S3 buckets and obj
 ## Features
 
 - **Browse S3 buckets and objects** with an intuitive, virtualized file manager interface built for large buckets
-- **Navigate folder structures** seamlessly with live object filtering and direct prefix/`s3://` jumping (`Ctrl+f`)
+- **Navigate folder structures** seamlessly with pagination-aware object filtering (`*`, `?`, `^prefix` S3 pushdown, bounded streaming scans) and direct prefix/`s3://` jumping (`Ctrl+f`)
 - **Upload and download files and directories** with parallel/pipelined transfers, determinate progress bars (speed & ETA), and `Esc` cancellation
 - **Multi-select batch operations** (`Space` / `Ctrl+a`) for downloading and deleting multiple files at once
 - **Preview selected text files smaller than 10 MB** with scrolling and fast case-insensitive search
@@ -217,23 +217,37 @@ s3ranger configure
 | `Ctrl+a` | Select all files/folders in the current prefix |
 | `Esc`    | Deselect all selections                        |
 | `Ctrl+r` | Refresh current view                           |
-| `Ctrl+f` | Filter buckets or filter/jump object prefix    |
+| `Ctrl+f` | Filter buckets or filter/scan/jump objects (`*`, `?`, `^prefix`) |
+| `Ctrl+n` | Scan next batch of matches in a paginated object filter |
 | `Ctrl+s` | Sort objects (by name, type, date, size)       |
 | `Ctrl+g` | Switch AWS profile, region, endpoint, or theme |
 | `Ctrl+h` | Show help modal                                |
 | `Ctrl+q` | Quit application                               |
 | `Ctrl+p` | Open command palette                           |
-| `a`      | Open contextual actions menu                   |
+| `a`      | Open contextual actions menu (when item(s) selected) |
 | `u`      | Upload file/folder                             |
 | `d`      | Download selected item(s)                      |
 | `p`      | Preview one selected text file smaller than 10 MB |
 | `c`      | Copy selected item(s)                          |
 | `m`      | Move selected item(s)                          |
 | `y`      | Copy S3 URI, HTTPS URL, or presigned URL       |
-| `i`      | Inspect/edit object metadata, properties, and tags |
+| `i`      | Inspect/edit metadata and tags of one selected file |
 | `Delete` | Delete selected item(s)                        |
 | `Ctrl+k` | Rename selected item                           |
 | `F1`     | Help                                           |
+
+Press `Ctrl+f` in the object list to filter objects without disabling pagination.
+Typing filters already-loaded objects immediately with zero S3 API calls,
+supporting case-insensitive substrings (`invoice`), glob wildcards (`*.parquet`,
+`2026-*.csv`, `report_??.json`), explicit S3 prefixes (`^logs` or `logs*`), and
+direct jumps (`dir/`, `/prefix`, `s3://bucket/prefix`). On paginated prefixes
+with unloaded pages, pressing `Enter` runs a native paginated S3 `Prefix` query
+for prefix patterns, or a bounded, cancellable streaming scan (with automatic
+S3 prefix pushdown for leading literals like `2026-`) that discards non-matches
+per page and pauses after 10 pages (10,000 keys) or 200 matches. Press `Ctrl+n`,
+`Enter`, click the bottom banner, or scroll past 80% to scan the next batch;
+press `Esc` to stop an active scan or close the filter and restore the base
+listing instantly.
 
 Select exactly one file with `Space`, then press `p` to preview it.
 In the preview popup, use arrow keys or Page Up/Down to scroll. `Ctrl+f`

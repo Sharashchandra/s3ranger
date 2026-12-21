@@ -79,29 +79,35 @@ async def test_contextual_footer_never_overflows_or_overlaps(monkeypatch, size, 
         if mode in ("buckets", "browse"):
             assert not badges
             assert "help" in keys
+            assert "open_actions" not in keys
             if mode == "browse":
-                assert "open_actions" in keys
+                assert "select_all" in keys
         else:
             assert len(badges) == 1
-            assert "open_actions" in keys
             assert "clear_selection" in keys
             if mode == "single_folder":
                 assert "preview" not in keys
                 assert "inspect_object" not in keys
+                if size[0] >= 120:
+                    assert "open_actions" not in keys
             elif mode == "single_binary":
                 assert "preview" not in keys
+                if size[0] >= 160:
+                    assert "open_actions" not in keys
             elif mode == "multi":
                 assert "preview" not in keys
                 assert "rename_item" not in keys
                 assert "copy_url" not in keys
                 assert "inspect_object" not in keys
+                assert "open_actions" not in keys
                 assert ("3 sel" if size[0] < 100 else "3 selected") in str(badges[0].content)
             elif mode == "single_text" and size[0] >= 160:
-                # Wide terminal fits every valid action and shows 'Actions' (not '+N more').
+                # Wide terminal fits every valid action and omits the redundant Actions key.
                 assert "preview" in keys
                 assert "inspect_object" in keys
-                assert keys["open_actions"].description == "Actions"
+                assert "open_actions" not in keys
             if mode == "single_text" and size[0] <= 120:
+                assert "open_actions" in keys
                 assert keys["open_actions"].description.startswith("+")
 
 
@@ -120,26 +126,14 @@ async def test_contextual_validity_rules_for_all_item_types(monkeypatch):
         await pilot.pause()
         view = objects.query_one(ListView)
 
-        # No selection -> empty selection actions, browse actions reflect highlighted item.
+        # No selection -> empty selection actions; Info (i) & Actions (a) require selection, Copy URL (y) does not.
         assert objects.get_contextual_selection_actions() == []
-        view.index = 0  # ".."
-        browse_parent = [a.action for a in objects.get_contextual_browse_actions()]
-        assert "toggle_selection" not in browse_parent
-        assert "copy_url" not in browse_parent
-        assert "inspect_object" not in browse_parent
-        assert "upload" in browse_parent
+        assert objects.check_action("open_actions", ()) is False
+        assert objects.check_action("inspect_object", ()) is False
+        assert objects.check_action("copy_url", ()) is True
 
-        view.index = 1  # folder
-        browse_folder = [a.action for a in objects.get_contextual_browse_actions()]
-        assert "copy_url" in browse_folder
-        assert "inspect_object" not in browse_folder
-
-        view.index = 2  # text file
-        browse_file = [a.action for a in objects.get_contextual_browse_actions()]
-        assert "copy_url" in browse_file
-        assert "inspect_object" in browse_file
-
-        # Select text file (<10MB): preview + info both included.
+        # Select text file (<10MB): preview + info both included, no browse-only actions.
+        view.index = 2
         await pilot.press("space")
         text_actions = [a.action for a in objects.get_contextual_selection_actions()]
         assert text_actions == [
@@ -152,6 +146,8 @@ async def test_contextual_validity_rules_for_all_item_types(monkeypatch):
             "copy_url",
             "inspect_object",
         ]
+        for browse_only in ("upload", "show_sort_overlay", "toggle_filter", "select_all", "toggle_selection"):
+            assert browse_only not in text_actions
         assert objects.get_actions_modal_title() == "Actions — notes.txt"
         await pilot.press("space")
 
@@ -194,7 +190,7 @@ async def test_contextual_validity_rules_for_all_item_types(monkeypatch):
         assert multi_actions == ["download", "move", "copy", "delete_item"]
         assert objects.get_actions_modal_title() == "Actions — 2 items selected"
 
-        # Long filename and long prefix truncation in modal title.
+        # Long filename truncation and no-selection fallback in modal title.
         long_name = "a" * 50 + ".txt"
         objects.objects = [{"key": long_name, "is_folder": False, "size_bytes": 10}]
         objects._selected_keys = {long_name}
@@ -202,12 +198,10 @@ async def test_contextual_validity_rules_for_all_item_types(monkeypatch):
         assert objects.get_actions_modal_title().endswith("...")
         objects._selected_keys.clear()
         objects.selected_count = 0
-        objects.current_prefix = "very/deep/" + "nested/" * 8
-        assert objects.get_actions_modal_title().endswith("...")
+        assert objects.get_actions_modal_title() == "Actions"
 
         # Folders-only / no-bucket guards.
         assert ObjectList(folders_only=True).get_contextual_selection_actions() == []
-        assert ObjectList(folders_only=True).get_contextual_browse_actions() == []
         empty_list = ObjectList()
         assert empty_list.get_actions_modal_title() == "Actions"
         assert empty_list._is_object_previewable(None) is False
@@ -298,13 +292,14 @@ async def test_actions_modal_keyboard_shortcut_mouse_and_guards(monkeypatch):
         await pilot.pause()
         assert objects.selected_count == 0
 
-        # 8. Browse mode ActionsModal works and 'space' shortcut selects the highlighted row.
+        # 8. In browse mode (nothing selected), 'a' does not open ActionsModal; Ctrl+a selects all directly.
         view.index = 1
         await pilot.press("a")
-        assert isinstance(application.screen, ActionsModal)
-        await pilot.press("space")
         await pilot.pause()
-        assert objects.selected_count == 1
+        assert not isinstance(application.screen, ActionsModal)
+        await pilot.press("ctrl+a")
+        await pilot.pause()
+        assert objects.selected_count == 3
 
         # 9. Empty ActionsModal handles on_mount cleanly.
         empty_modal = ActionsModal("Empty", [])

@@ -86,6 +86,8 @@ class BucketList(Static):
         self._saved_scroll_position = None
         self._load_generation = 0
         self._inflight_bucket_prefetches: set[str] = set()
+        self._bucket_filter_cache: tuple[int, int, str, list[dict]] | None = None
+        self._base_uniform_key: tuple[int, int, int, bool] | None = None
 
         try:
             loading_more = self.query_one("#bucket-loading-more", Static)
@@ -443,16 +445,35 @@ class BucketList(Static):
         return result
 
     def _get_filtered_buckets(self) -> list[dict]:
-        """Get buckets filtered by current filter text (local filtering)."""
+        """Get buckets filtered by current filter text with incremental narrowing."""
         if not self.filter_text:
+            self._bucket_filter_cache = None
             return self._all_loaded_buckets.copy()
 
         filter_lower = self.filter_text.lower()
-        return [
-            bucket
-            for bucket in self._all_loaded_buckets
-            if filter_lower in (bucket.get("name_lower") or bucket["name"].lower())
-        ]
+        src = self._all_loaded_buckets
+        src_id = id(src)
+        src_len = len(src)
+        scan_source = src
+        cache = self._bucket_filter_cache
+        if (
+            cache is not None
+            and cache[0] == src_id
+            and cache[1] == src_len
+            and cache[2] in filter_lower
+        ):
+            scan_source = cache[3]
+
+        if scan_source and "name_lower" in scan_source[0]:
+            matched = [b for b in scan_source if filter_lower in b["name_lower"]]
+        else:
+            matched = [
+                bucket
+                for bucket in scan_source
+                if filter_lower in (bucket.get("name_lower") or bucket["name"].lower())
+            ]
+        self._bucket_filter_cache = (src_id, src_len, filter_lower, matched)
+        return matched
 
     def _update_list_display(
         self,
@@ -484,7 +505,18 @@ class BucketList(Static):
         """Populate the virtualized ListView with bucket items in O(1) DOM cost."""
         try:
             list_view = self.query_one("#bucket-list-view", VirtualBucketListView)
-            list_view.set_items(buckets, preserve_position=preserve_position)
+            base_sig = (
+                id(self._all_loaded_buckets),
+                len(self._all_loaded_buckets),
+                list_view._content_width(),
+                list_view._is_compact(),
+            )
+            known_uniform = bool(self.filter_text) and self._base_uniform_key == base_sig
+            list_view.set_items(
+                buckets, preserve_position=preserve_position, known_uniform=known_uniform
+            )
+            if not self.filter_text:
+                self._base_uniform_key = base_sig if list_view.is_uniform_height else None
             self._saved_scroll_position = None
         except Exception:
             self._saved_scroll_position = None

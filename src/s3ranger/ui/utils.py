@@ -130,6 +130,11 @@ def copy_text_to_clipboard(app, text: str) -> None:
                 continue
 
 
+_KB = 1024
+_MB = 1024 * 1024
+_GB = 1024 * 1024 * 1024
+
+
 def format_file_size(size: int) -> str:
     """Format file size in human-readable format.
 
@@ -139,14 +144,13 @@ def format_file_size(size: int) -> str:
     Returns:
         Formatted size string (e.g., "1.5 MB", "250 KB")
     """
-    if size < 1024:
+    if size < _KB:
         return f"{size} B"
-    elif size < 1024 * 1024:
-        return f"{size / 1024:.1f} KB"
-    elif size < 1024 * 1024 * 1024:
-        return f"{size / (1024 * 1024):.1f} MB"
-    else:
-        return f"{size / (1024 * 1024 * 1024):.1f} GB"
+    if size < _MB:
+        return f"{size / _KB:.1f} KB"
+    if size < _GB:
+        return f"{size / _MB:.1f} MB"
+    return f"{size / _GB:.1f} GB"
 
 
 def format_object_display_text(name: str, size: int = 0) -> str:

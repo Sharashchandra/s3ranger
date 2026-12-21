@@ -1,13 +1,30 @@
+import threading
+import time
+
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.reactive import reactive
-from textual.widgets import Input, Label, ListItem, ListView, LoadingIndicator, Static
+from textual.widgets import Button, Input, Label, ListItem, ListView, LoadingIndicator, Static
 
 from s3ranger.gateways.cache import listing_cache
 from s3ranger.gateways.s3 import PREVIEW_LIMIT, S3
-from s3ranger.ui.constants import DEFAULT_DOWNLOAD_DIRECTORY, OBJECT_LIST_PAGE_SIZE, SCROLL_THRESHOLD_ITEMS
+from s3ranger.ui.constants import (
+    DEFAULT_DOWNLOAD_DIRECTORY,
+    OBJECT_FILTER_MAX_MATCHES,
+    OBJECT_FILTER_SCAN_MATCH_BATCH,
+    OBJECT_FILTER_SCAN_MAX_PAGES,
+    OBJECT_LIST_PAGE_SIZE,
+    SCROLL_THRESHOLD_ITEMS,
+)
+from s3ranger.ui.object_filter import (
+    FilterSession,
+    ObjectFilterQuery,
+    format_compact_count,
+    format_filter_status,
+    parse_filter_query,
+)
 from s3ranger.ui.utils import dispatch_to_ui, format_file_size, format_folder_display_text
 from s3ranger.ui.widgets.breadcrumb import Breadcrumb
 from s3ranger.ui.widgets.virtual_list import VirtualObjectListView
@@ -40,13 +57,23 @@ _FOLDERS_ONLY_BLOCKED_ACTIONS = frozenset(
         "select_all",
         "clear_selection",
         "toggle_filter",
+        "scan_more_matches",
         "copy_url",
         "inspect_object",
         "open_actions",
     }
 )
 _SELECTION_REQUIRED_ACTIONS = frozenset(
-    {"preview", "download", "delete_item", "rename_item", "move", "copy"}
+    {
+        "preview",
+        "download",
+        "delete_item",
+        "rename_item",
+        "move",
+        "copy",
+        "inspect_object",
+        "open_actions",
+    }
 )
 _MULTI_SELECT_BLOCKED_ACTIONS = frozenset(
     {"preview", "upload", "rename_item", "show_sort_overlay", "copy_url", "inspect_object"}
@@ -168,6 +195,16 @@ class ObjectItem(ListItem):
         return self._can_select
 
 
+class _ScanMoreBanner(Static):
+    """Clickable 1-row banner shown when a streaming filter scan pauses with more pages."""
+
+    def on_click(self) -> None:
+        for ancestor in self.ancestors:
+            if isinstance(ancestor, ObjectList):
+                ancestor.action_scan_more_matches()
+                return
+
+
 class ObjectList(Static):
     """Right panel widget displaying the contents of the selected S3 bucket."""
 
@@ -182,10 +219,11 @@ class ObjectList(Static):
         Binding("y", "copy_url", "Copy URL", show=False),
         Binding("i", "inspect_object", "Info", show=False),
         Binding("ctrl+f", "toggle_filter", "Filter"),
+        Binding("ctrl+n", "scan_more_matches", "Scan More", show=False),
         Binding("ctrl+s", "show_sort_overlay", "Sort"),
         Binding("space", "toggle_selection", "Select"),
-        Binding("a", "open_actions", "Actions"),
-        Binding("ctrl+a", "select_all", "Select All", show=False),
+        Binding("a", "open_actions", "Actions", show=False),
+        Binding("ctrl+a", "select_all", "Select All"),
         Binding("escape", "clear_selection", "Clear Selection", show=False),
     ]
 
@@ -241,14 +279,40 @@ class ObjectList(Static):
         self._unsorted_file_objects: list[dict] = []
         self._pending_append_items = None
         self._load_generation = 0
-        self._server_search_prefix: str = ""
+        self._filter_generation = 0
+        self._filter_session: FilterSession | None = None
+        self._parsed_filter: ObjectFilterQuery = parse_filter_query("")
+        self._local_filter_cache: tuple[int, int, str, str, list[dict]] | None = None
+        self._base_uniform_key: tuple[int, int, int, bool] | None = None
         self._suppress_bucket_watch: bool = False
         self._inflight_prefetches: set[tuple[str, str, str]] = set()
+
+    @property
+    def _server_search_prefix(self) -> str:
+        """Return the active S3 prefix pushed down by the current filter session, if any."""
+        if self._filter_session is not None:
+            return self._filter_session.query.server_prefix
+        return ""
+
+    def _can_scan_more(self) -> bool:
+        """Return True if an active streaming scan is paused with additional S3 pages."""
+        session = self._filter_session
+        return bool(
+            not self.folders_only
+            and session is not None
+            and session.mode == "streaming_scan"
+            and session.has_more
+            and not session.is_scanning
+            and not session.capped
+        )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Check if an action is allowed based on current selection state."""
         if self.folders_only and action in _FOLDERS_ONLY_BLOCKED_ACTIONS:
             return False
+
+        if action == "scan_more_matches":
+            return self._can_scan_more()
 
         if self.selected_count == 0 and action in _SELECTION_REQUIRED_ACTIONS:
             return False
@@ -271,10 +335,11 @@ class ObjectList(Static):
             yield Breadcrumb()
             with Horizontal(id="object-filter-bar"):
                 yield Input(
-                    placeholder="Filter objects... (Enter: prefix jump / s3://... · Esc: close)",
+                    placeholder="Filter objects (*, ?, ^prefix, dir/, s3://...)",
                     id="object-filter-input",
                 )
                 yield Static("", id="object-filter-status")
+                yield Button("Enter", id="object-filter-submit")
             with Horizontal(id="object-list-header"):
                 if not self.folders_only:
                     yield Label("", classes="object-checkbox-header")
@@ -285,6 +350,7 @@ class ObjectList(Static):
                 yield Label("Size", classes="object-size-header")
             yield LoadingIndicator(id="object-loading")
             yield VirtualObjectListView(show_checkbox=not self.folders_only, id="object-list")
+            yield _ScanMoreBanner("", id="object-filter-more-banner")
             yield Static("Loading more...", id="object-loading-more")
 
     def on_mount(self) -> None:
@@ -300,7 +366,11 @@ class ObjectList(Static):
         self._saved_scroll_position = None
         self._pending_append_items = None
         self._load_generation = 0
-        self._server_search_prefix = ""
+        self._filter_generation = 0
+        self._filter_session = None
+        self._parsed_filter = parse_filter_query("")
+        self._local_filter_cache = None
+        self._base_uniform_key = None
 
         try:
             loading_more = self.query_one("#object-loading-more", Static)
@@ -310,10 +380,21 @@ class ObjectList(Static):
         try:
             filter_bar = self.query_one("#object-filter-bar", Horizontal)
             filter_bar.display = False
+            self.query_one("#object-filter-status", Static).display = False
+            self.query_one("#object-filter-submit", Button).display = False
+        except Exception:
+            pass
+        try:
+            more_banner = self.query_one("#object-filter-more-banner", Static)
+            more_banner.display = False
         except Exception:
             pass
 
         self._setup_scroll_monitoring()
+
+    def on_unmount(self) -> None:
+        """Cancel any active background filter scan when the widget is unmounted."""
+        self._cancel_active_filter_scan()
 
     def _setup_scroll_monitoring(self) -> None:
         """Set up monitoring of scroll position for mouse-based pagination"""
@@ -335,7 +416,7 @@ class ObjectList(Static):
         self._check_scroll_for_pagination()
 
     def _check_scroll_for_pagination(self) -> None:
-        """Check if we should load more objects based on scroll position"""
+        """Check if we should load more objects (base, server prefix, or streaming scan)."""
         if not getattr(self.app, "enable_pagination", True):
             return
 
@@ -351,7 +432,33 @@ class ObjectList(Static):
             near_bottom = max_scroll == 0 or (max_scroll > 0 and scroll_y >= max_scroll * 0.8)
 
             current_index = list_view.index
-            near_bottom_by_index = current_index is not None and (total_items - current_index <= SCROLL_THRESHOLD_ITEMS)
+            near_bottom_by_index = current_index is not None and (
+                total_items - current_index <= SCROLL_THRESHOLD_ITEMS
+            )
+
+            session = self._filter_session
+            if session is not None:
+                if session.mode == "server_prefix":
+                    if (
+                        (near_bottom or near_bottom_by_index)
+                        and session.has_more
+                        and not session.is_scanning
+                    ):
+                        self._load_more_server_prefix_objects()
+                elif session.mode == "streaming_scan":
+                    if (
+                        max_scroll > 0
+                        and scroll_y >= max_scroll * 0.8
+                        and session.has_more
+                        and not session.is_scanning
+                        and not session.capped
+                    ):
+                        self._continue_streaming_scan()
+                return
+
+            # Never auto-paginate the unfiltered base listing while typing a local filter.
+            if self.filter_text:
+                return
 
             if (near_bottom or near_bottom_by_index) and self.has_more_objects and not self._is_fetching:
                 self._load_more_objects()
@@ -474,12 +581,25 @@ class ObjectList(Static):
                 if preserve_position and new_items is not None and self.sort_column is None
                 else None
             )
+            base_sig = (
+                id(self._unsorted_objects),
+                len(self._unsorted_objects),
+                list_view._content_width(),
+                list_view._is_compact(),
+            )
+            known_uniform = (
+                self._filter_session is None
+                and self._base_uniform_key == base_sig
+            )
             list_view.set_items(
                 self.objects,
                 selected_keys=self._selected_keys,
                 preserve_position=preserve_position,
                 append_only=append_only,
+                known_uniform=known_uniform,
             )
+            if self._filter_session is None and not self.filter_text:
+                self._base_uniform_key = base_sig if list_view.is_uniform_height else None
             self._saved_scroll_position = None
         except Exception:
             self._saved_scroll_position = None
@@ -501,11 +621,10 @@ class ObjectList(Static):
         generation = self._load_generation
 
         enable_pagination = getattr(self.app, "enable_pagination", True)
-        effective_prefix = self._get_effective_fetch_prefix()
-        if not force_refresh and not self._server_search_prefix:
+        if not force_refresh:
             cached = listing_cache.get_prefix(
                 self.current_bucket,
-                effective_prefix,
+                self.current_prefix,
                 enable_pagination=enable_pagination,
             )
             if cached is not None:
@@ -520,14 +639,14 @@ class ObjectList(Static):
                     cached_ui_files=cached.get("ui_files"),
                 )
                 return
-        elif force_refresh:
+        else:
             listing_cache.invalidate_prefix(self.current_bucket, self.current_prefix)
 
         self._is_fetching = True
         app = self.app
         bucket = self.current_bucket
         S3.submit_background(
-            self._fetch_objects, None, False, generation, app, bucket, effective_prefix
+            self._fetch_objects, None, False, generation, app, bucket, self.current_prefix
         )
 
     def _load_more_objects(self) -> None:
@@ -543,7 +662,7 @@ class ObjectList(Static):
 
         generation = self._load_generation
         bucket = self.current_bucket
-        prefix = self._get_effective_fetch_prefix()
+        prefix = self.current_prefix
         token = self._continuation_token
 
         prefetched = listing_cache.pop_prefetched_page(bucket, prefix, token)
@@ -687,9 +806,14 @@ class ObjectList(Static):
             parent = [self._create_parent_dir_object()] if self.current_prefix else []
             ui_objects = parent + self._unsorted_folder_objects + self._unsorted_file_objects
             self._unsorted_objects = ui_objects
-            self._preserve_position_on_update = not bool(self.filter_text)
-            self._pending_append_items = None if self.filter_text else (new_folder_objects + new_file_objects)
-            self.objects = self._apply_filter_and_sort(ui_objects)
+            if self._filter_session is None:
+                self._preserve_position_on_update = not bool(self.filter_text)
+                self._pending_append_items = (
+                    None
+                    if (self.filter_text or new_folder_objects)
+                    else new_file_objects
+                )
+                self.objects = self._apply_filter_and_sort(ui_objects)
             self.is_loading_more = False
         else:
             self._unsorted_folder_objects = new_folder_objects
@@ -697,13 +821,14 @@ class ObjectList(Static):
             parent = [self._create_parent_dir_object()] if self.current_prefix else []
             ui_objects = parent + self._unsorted_folder_objects + self._unsorted_file_objects
             self._unsorted_objects = ui_objects
-            self._preserve_position_on_update = False
-            self._pending_append_items = None
-            self.objects = self._apply_filter_and_sort(ui_objects)
-            self.is_loading = False
-            self.call_after_refresh(self._focus_first_item)
+            if self._filter_session is None:
+                self._preserve_position_on_update = False
+                self._pending_append_items = None
+                self.objects = self._apply_filter_and_sort(ui_objects)
+                self.is_loading = False
+                self.call_after_refresh(self._focus_first_item)
 
-        if not from_cache and self.current_bucket and not self._server_search_prefix:
+        if not from_cache and self.current_bucket:
             enable_pagination = getattr(self.app, "enable_pagination", True)
             cache_entry: dict = {
                 "files": list(self._all_loaded_files),
@@ -722,7 +847,7 @@ class ObjectList(Static):
 
         if next_token is not None and self.current_bucket:
             self._prefetch_next_page(
-                self.current_bucket, self._get_effective_fetch_prefix(), next_token
+                self.current_bucket, self.current_prefix, next_token
             )
 
         self._update_filter_status()
@@ -845,14 +970,18 @@ class ObjectList(Static):
             if hasattr(dt, "year")
             else dt.strftime("%Y-%m-%d %H:%M")
         )
+        key_lower = filename.lower()
+        dot_idx = key_lower.rfind(".")
+        ext = key_lower[dot_idx + 1 :] if dot_idx != -1 else ""
+        size_bytes = s3_object["Size"]
         return {
             "key": filename,
-            "key_lower": filename.lower(),
+            "key_lower": key_lower,
             "is_folder": False,
-            "size": format_file_size(s3_object["Size"]),
-            "size_bytes": s3_object["Size"],
+            "size": format_file_size(size_bytes),
+            "size_bytes": size_bytes,
             "modified": modified,
-            "type": self._get_file_extension(filename),
+            "type": ext,
         }
 
     def _get_file_extension(self, filename: str) -> str:
@@ -942,56 +1071,194 @@ class ObjectList(Static):
         """Focus the object list view."""
         self._focus_first_item()
 
-    def _get_effective_fetch_prefix(self) -> str:
-        """Return the S3 Prefix used when fetching objects (including active server search)."""
-        if self._server_search_prefix:
-            return f"{self.current_prefix}{self._server_search_prefix}"
-        return self.current_prefix
+    def _get_parsed_filter(self) -> ObjectFilterQuery:
+        """Return the cached parsed query for ``self.filter_text``."""
+        stripped = self.filter_text.strip()
+        if self._parsed_filter.raw != stripped:
+            self._parsed_filter = parse_filter_query(stripped)
+        return self._parsed_filter
 
     def _apply_filter_and_sort(self, ui_objects: list[dict]) -> list[dict]:
-        """Apply local substring filter (if any) and active sort column."""
+        """Apply local substring/prefix/glob filter with incremental narrowing and active sort."""
         filtered = ui_objects
-        if self.filter_text and not self._server_search_prefix:
-            needle = self.filter_text.lower()
-            filtered = [
-                obj
-                for obj in ui_objects
-                if obj.get("key") == PARENT_DIR_KEY
-                or needle in (obj.get("key_lower") or obj.get("key", "").lower())
-            ]
+        if self.filter_text and self._filter_session is None:
+            parsed = self._get_parsed_filter()
+            kind = parsed.kind
+            if kind in ("substring", "prefix", "glob"):
+                has_parent = bool(ui_objects and ui_objects[0].get("key") == PARENT_DIR_KEY)
+                parent = [ui_objects[0]] if has_parent else []
+                body = ui_objects[1:] if has_parent else ui_objects
+                src_id = id(ui_objects)
+                src_len = len(ui_objects)
+
+                scan_source = body
+                cache = self._local_filter_cache
+                if kind == "substring":
+                    needle = parsed._needle_lower
+                    if (
+                        cache is not None
+                        and cache[0] == src_id
+                        and cache[1] == src_len
+                        and cache[2] == "substring"
+                        and cache[3] in needle
+                    ):
+                        scan_source = cache[4]
+                    if scan_source and "key_lower" in scan_source[0]:
+                        matched = [obj for obj in scan_source if needle in obj["key_lower"]]
+                    else:
+                        matched = [
+                            obj
+                            for obj in scan_source
+                            if needle in (obj.get("key_lower") or obj.get("key", "").lower())
+                        ]
+                    self._local_filter_cache = (src_id, src_len, "substring", needle, matched)
+                elif kind == "prefix":
+                    pfx = parsed._prefix_lower
+                    if (
+                        cache is not None
+                        and cache[0] == src_id
+                        and cache[1] == src_len
+                        and cache[2] == "prefix"
+                        and pfx.startswith(cache[3])
+                    ):
+                        scan_source = cache[4]
+                    if scan_source and "key_lower" in scan_source[0]:
+                        matched = [obj for obj in scan_source if obj["key_lower"].startswith(pfx)]
+                    else:
+                        matched = [
+                            obj
+                            for obj in scan_source
+                            if (obj.get("key_lower") or obj.get("key", "").lower()).startswith(pfx)
+                        ]
+                    self._local_filter_cache = (src_id, src_len, "prefix", pfx, matched)
+                elif parsed._match_all:
+                    matched = list(body)
+                elif parsed._suffix_lower:
+                    suf = parsed._suffix_lower
+                    if body and "key_lower" in body[0]:
+                        matched = [obj for obj in body if obj["key_lower"].endswith(suf)]
+                    else:
+                        matched = [
+                            obj
+                            for obj in body
+                            if (obj.get("key_lower") or obj.get("key", "").lower()).endswith(suf)
+                        ]
+                else:
+                    match_fn = parsed._regex.fullmatch
+                    if body and "key_lower" in body[0]:
+                        matched = [obj for obj in body if match_fn(obj["key_lower"]) is not None]
+                    else:
+                        matched = [
+                            obj
+                            for obj in body
+                            if match_fn(obj.get("key_lower") or obj.get("key", "").lower())
+                            is not None
+                        ]
+                filtered = parent + matched if parent else matched
         if self.sort_column is not None:
             return self._sort_objects(filtered, self.sort_column, self.sort_ascending)
         return filtered
 
+    def _build_session_ui_objects(self, session: FilterSession) -> list[dict]:
+        """Build the sorted display object list for an active server/streaming filter session."""
+        parent = [self._create_parent_dir_object()] if self.current_prefix else []
+        ui_objects = parent + session.matched_folders + session.matched_files
+        if self.sort_column is not None:
+            return self._sort_objects(ui_objects, self.sort_column, self.sort_ascending)
+        return ui_objects
+
+    def _cancel_active_filter_scan(self) -> None:
+        """Signal any active server-prefix or streaming-scan worker to abort immediately."""
+        session = self._filter_session
+        if session is not None:
+            session.cancel_event.set()
+            session.is_scanning = False
+        self._filter_generation += 1
+
+    def _restore_base_objects(self) -> None:
+        """Restore the unfiltered base prefix objects from memory in O(1) with zero S3 calls."""
+        self._preserve_position_on_update = False
+        self._pending_append_items = None
+        if not self._is_fetching:
+            self.is_loading = False
+            self.is_loading_more = False
+        self.objects = self._apply_filter_and_sort(self._unsorted_objects)
+
+    def _refresh_bindings_safe(self) -> None:
+        """Refresh app keybindings when mounted."""
+        try:
+            self.app.refresh_bindings()
+        except Exception:
+            pass
+
     def _reset_filter_state(self, *, hide: bool = False) -> None:
-        """Clear filter input, local filter text, and any server-side search prefix."""
-        self._server_search_prefix = ""
+        """Cancel any active scan and clear filter input, parsed query, and status/banner."""
+        self._cancel_active_filter_scan()
+        self._filter_session = None
+        self._parsed_filter = parse_filter_query("")
         self.filter_text = ""
+        if not self._is_fetching:
+            self.is_loading_more = False
         try:
             filter_input = self.query_one("#object-filter-input", Input)
             filter_input.value = ""
             if hide:
                 self.query_one("#object-filter-bar", Horizontal).display = False
-            self.query_one("#object-filter-status", Static).update("")
+                self.query_one("#object-filter-submit", Button).display = False
+            status = self.query_one("#object-filter-status", Static)
+            status.update("")
+            status.display = False
+            self.query_one("#object-filter-more-banner", Static).display = False
+        except Exception:
+            pass
+        self._refresh_bindings_safe()
+
+    def _is_compact_layout(self) -> bool:
+        return bool(self.is_mounted and self.app.has_class("compact"))
+
+    def _update_scan_more_banner(self) -> None:
+        """Show or hide the clickable bottom banner for resuming a paused streaming scan."""
+        try:
+            banner = self.query_one("#object-filter-more-banner", Static)
+            if self._can_scan_more():
+                session = self._filter_session
+                count = session.match_count
+                scanned = format_compact_count(session.scanned_items)
+                if self._is_compact_layout():
+                    banner.update(f"{count} matches ({scanned} scanned) — Ctrl+n: scan more")
+                else:
+                    step_size = format_compact_count(
+                        OBJECT_FILTER_SCAN_MAX_PAGES * OBJECT_LIST_PAGE_SIZE
+                    )
+                    banner.update(
+                        f"Showing {count} matches from {scanned} scanned — "
+                        f"Press Ctrl+n (or Enter in filter) to scan next {step_size}"
+                    )
+                banner.display = True
+            else:
+                banner.display = False
         except Exception:
             pass
 
     def _update_filter_status(self) -> None:
-        """Update the match-count / prefix-jump badge in the object filter bar."""
+        """Update the match-count / prefix-jump / streaming-scan badge in the filter bar."""
         try:
             status = self.query_one("#object-filter-status", Static)
-            if self._server_search_prefix:
-                count = sum(1 for o in self.objects if o.get("key") != PARENT_DIR_KEY)
-                status.update(f"S3: {self._server_search_prefix}* ({count})")
-            elif self.filter_text:
-                if self.filter_text.startswith("s3://") or self.filter_text.endswith("/") or self.filter_text.startswith("/"):
-                    status.update("Enter: jump")
-                else:
-                    matched = sum(1 for o in self.objects if o.get("key") != PARENT_DIR_KEY)
-                    total = sum(1 for o in self._unsorted_objects if o.get("key") != PARENT_DIR_KEY)
-                    status.update(f"{matched}/{total}")
-            else:
-                status.update("")
+            objs = self.objects
+            matched = len(objs) - (1 if objs and objs[0]["key"] == PARENT_DIR_KEY else 0)
+            unsorted = self._unsorted_objects
+            total = len(unsorted) - (1 if unsorted and unsorted[0]["key"] == PARENT_DIR_KEY else 0)
+            text = format_filter_status(
+                session=self._filter_session,
+                filter_text=self.filter_text,
+                parsed=self._get_parsed_filter(),
+                matched=matched,
+                total=total,
+                has_more_base=self.has_more_objects,
+                compact=self._is_compact_layout(),
+            )
+            status.update(text)
+            status.display = bool(text)
         except Exception:
             pass
 
@@ -1003,61 +1270,693 @@ class ObjectList(Static):
         try:
             filter_bar = self.query_one("#object-filter-bar", Horizontal)
             filter_input = self.query_one("#object-filter-input", Input)
+            submit_btn = self.query_one("#object-filter-submit", Button)
             filter_bar.display = True
+            submit_btn.display = True
             filter_input.focus()
         except Exception:
             pass
 
+    def action_scan_more_matches(self) -> None:
+        """Resume a paused streaming filter scan for the next bounded batch of pages."""
+        if self._can_scan_more():
+            self._continue_streaming_scan()
+
     def on_input_changed(self, event: Input.Changed) -> None:
-        """Filter currently loaded objects locally as the user types."""
+        """Filter currently loaded objects locally as the user types (zero S3 calls)."""
         if event.input.id != "object-filter-input":
+            return
+        if event.value != event.input.value:
             return
         new_value = event.value
-        if self._server_search_prefix and not new_value:
-            self._server_search_prefix = ""
-            self.filter_text = ""
-            self._load_bucket_objects()
+        if new_value == self.filter_text and self._filter_session is None:
             return
+
+        had_session = self._filter_session is not None
+        if had_session:
+            if new_value.strip() == self._filter_session.query.raw:
+                self.filter_text = new_value
+                return
+            self._cancel_active_filter_scan()
+            self._filter_session = None
+            if not self._is_fetching:
+                self.is_loading = False
+                self.is_loading_more = False
+
         self.filter_text = new_value
-        if not self._server_search_prefix:
-            self.objects = self._apply_filter_and_sort(self._unsorted_objects)
+        self._parsed_filter = parse_filter_query(new_value)
+        self._preserve_position_on_update = False
+        self._pending_append_items = None
+        self.objects = self._apply_filter_and_sort(self._unsorted_objects)
         self._update_filter_status()
+        self._update_scan_more_banner()
+        if had_session:
+            self._refresh_bindings_safe()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Submit the filter bar query when clicking the Enter button."""
+        if event.button.id != "object-filter-submit":
+            return
+        try:
+            filter_input = self.query_one("#object-filter-input", Input)
+            self._submit_filter_query(filter_input.value)
+        except Exception:
+            pass
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Handle Enter inside the object filter bar: prefix jump, server search, or focus list."""
+        """Handle Enter inside the object filter bar: jump, S3 prefix search, or streaming scan."""
         if event.input.id != "object-filter-input":
             return
-        query = event.value.strip()
-        if not query:
+        self._submit_filter_query(event.value)
+
+    def _submit_filter_query(self, raw_value: str) -> None:
+        """Execute a submitted filter bar query (via Enter key or Enter button click)."""
+        parsed = parse_filter_query(raw_value)
+        if parsed.kind == "empty":
             self._reset_filter_state(hide=True)
-            self.objects = self._apply_filter_and_sort(self._unsorted_objects)
+            self._restore_base_objects()
             self._focus_first_item()
             return
 
-        if query.startswith("s3://"):
-            bucket, prefix = S3.resolve_s3_location(query)
+        if parsed.kind == "jump_s3":
+            bucket, prefix = S3.resolve_s3_location(parsed.raw)
             if not bucket:
                 self.notify("Invalid S3 URI", severity="error")
                 return
             self.jump_to_s3_path(bucket, prefix)
             return
 
-        if query.startswith("/") or query.endswith("/"):
+        if parsed.kind == "jump_path":
+            query = parsed.raw
             target_prefix = query.lstrip("/") if query.startswith("/") else f"{self.current_prefix}{query}"
             if target_prefix and not target_prefix.endswith("/"):
                 target_prefix += "/"
             self.jump_to_s3_path(self.current_bucket, target_prefix)
             return
 
-        if self.has_more_objects:
-            self._server_search_prefix = query
-            self._clear_selection()
-            self.is_loading = True
-            self._load_bucket_objects()
+        # If a paused streaming scan for this exact query has more pages, Enter resumes it.
+        if (
+            self._filter_session is not None
+            and self._filter_session.query == parsed
+            and self._can_scan_more()
+        ):
+            self._continue_streaming_scan()
             return
 
-        # All objects are already loaded; move focus to filtered results.
-        self._focus_first_item()
+        # All objects in the current prefix are already loaded locally; focus filtered list.
+        if not self.has_more_objects:
+            self._focus_first_item()
+            return
+
+        # Paginated prefix with unloaded pages: check filter cache first, then launch S3 query/scan.
+        self.filter_text = raw_value
+        self._parsed_filter = parsed
+        if self._try_restore_cached_filter_session(parsed):
+            return
+        if parsed.kind == "prefix":
+            self._start_server_prefix_search(parsed)
+        else:
+            self._start_streaming_scan(parsed)
+
+    # -------------------------Scalable Filter Sessions------------------------- #
+
+    def _cache_filter_session(self, session: FilterSession) -> None:
+        """Persist a completed/paused server filter session snapshot in TTL LRU cache."""
+        if not self.current_bucket or session.stopped_by_user:
+            return
+        listing_cache.set_filter_result(
+            self.current_bucket,
+            self.current_prefix,
+            session.query.raw,
+            folders_only=self.folders_only,
+            value={
+                "mode": session.mode,
+                "matched_folders": list(session.matched_folders),
+                "matched_files": list(session.matched_files),
+                "matched_keys": set(session.matched_keys),
+                "continuation_token": session.continuation_token,
+                "has_more": session.has_more,
+                "scanned_items": session.scanned_items,
+                "scanned_pages": session.scanned_pages,
+                "capped": session.capped,
+            },
+        )
+
+    def _try_restore_cached_filter_session(self, parsed: ObjectFilterQuery) -> bool:
+        """Restore a cached server-prefix or streaming-scan session in 0ms if fresh."""
+        if not self.current_bucket:
+            return False
+        cached = listing_cache.get_filter_result(
+            self.current_bucket,
+            self.current_prefix,
+            parsed.raw,
+            folders_only=self.folders_only,
+        )
+        if cached is None:
+            return False
+
+        self._cancel_active_filter_scan()
+        self._clear_all_selections()
+        session = FilterSession(
+            query=parsed,
+            mode=cached["mode"],
+            generation=self._filter_generation,
+            matched_folders=list(cached["matched_folders"]),
+            matched_files=list(cached["matched_files"]),
+            matched_keys=set(cached["matched_keys"]),
+            continuation_token=cached["continuation_token"],
+            has_more=cached["has_more"],
+            is_scanning=False,
+            scanned_items=cached["scanned_items"],
+            scanned_pages=cached["scanned_pages"],
+            capped=cached["capped"],
+        )
+        self._filter_session = session
+        self._preserve_position_on_update = False
+        self._pending_append_items = None
+        self.objects = self._build_session_ui_objects(session)
+        self._update_filter_status()
+        self._update_scan_more_banner()
+        self._refresh_bindings_safe()
+        if session.mode == "server_prefix" and session.match_count > 0:
+            self.call_after_refresh(self._focus_first_item)
+        return True
+
+    def _start_server_prefix_search(self, parsed: ObjectFilterQuery) -> None:
+        """Start a native S3 Prefix-filtered paginated session (O(1) scale on any bucket size)."""
+        self._cancel_active_filter_scan()
+        self._clear_all_selections()
+        self._clear_selection()
+        session = FilterSession(
+            query=parsed,
+            mode="server_prefix",
+            generation=self._filter_generation,
+            is_scanning=True,
+        )
+        self._filter_session = session
+        self.is_loading = True
+        self._update_filter_status()
+        self._update_scan_more_banner()
+
+        app = self.app
+        bucket = self.current_bucket
+        base_prefix = self.current_prefix
+        S3.submit_background(
+            self._fetch_server_prefix_page, session, None, False, app, bucket, base_prefix
+        )
+
+    def _load_more_server_prefix_objects(self) -> None:
+        """Load the next page of an active server-side S3 prefix search."""
+        session = self._filter_session
+        if (
+            session is None
+            or session.mode != "server_prefix"
+            or session.is_scanning
+            or not session.has_more
+            or not session.continuation_token
+        ):
+            return
+
+        bucket = self.current_bucket
+        base_prefix = self.current_prefix
+        effective_prefix = f"{base_prefix}{session.query.server_prefix}"
+        token = session.continuation_token
+
+        prefetched = listing_cache.pop_prefetched_page(bucket, effective_prefix, token)
+        if prefetched is not None:
+            self._on_server_prefix_loaded(
+                session,
+                prefetched["files"],
+                prefetched["folders"],
+                prefetched["continuation_token"],
+                True,
+            )
+            return
+
+        session.is_scanning = True
+        self.is_loading_more = True
+        app = self.app
+        S3.submit_background(
+            self._fetch_server_prefix_page, session, token, True, app, bucket, base_prefix
+        )
+
+    def _fetch_server_prefix_page(
+        self,
+        session: FilterSession,
+        continuation_token: str | None,
+        is_loading_more: bool,
+        app,
+        bucket: str,
+        base_prefix: str,
+    ) -> None:
+        """Fetch one S3 page for a server-prefix filter session in a background thread."""
+        try:
+            if session.cancel_event.is_set():
+                return
+            effective_prefix = f"{base_prefix}{session.query.server_prefix}"
+            response = S3.list_objects_for_prefix_paginated(
+                bucket_name=bucket,
+                prefix=effective_prefix,
+                max_keys=OBJECT_LIST_PAGE_SIZE,
+                continuation_token=continuation_token,
+            )
+            if session.cancel_event.is_set():
+                return
+            files = response["files"]
+            folders = response["folders"]
+            next_token = response["continuation_token"]
+            dispatch_to_ui(
+                app,
+                lambda: self._on_server_prefix_loaded(
+                    session, files, folders, next_token, is_loading_more
+                ),
+            )
+        except Exception as error:
+            if session.cancel_event.is_set():
+                return
+            captured = error
+            dispatch_to_ui(
+                app,
+                lambda: self._on_filter_session_error(session, captured),
+            )
+
+    def _on_server_prefix_loaded(
+        self,
+        session: FilterSession,
+        files: list[dict],
+        folders: list[dict],
+        next_token: str | None,
+        is_loading_more: bool,
+    ) -> None:
+        """Handle a completed page from a native S3 server-prefix filter session."""
+        if (
+            self._filter_session is not session
+            or session.generation != self._filter_generation
+            or session.cancel_event.is_set()
+        ):
+            return
+
+        prefix_len = len(self.current_prefix)
+        new_folders: list[dict] = []
+        for folder in folders:
+            folder_prefix = folder.get("Prefix", "")
+            if folder_prefix not in session.matched_keys:
+                session.matched_keys.add(folder_prefix)
+                folder_name = folder_prefix[prefix_len:].rstrip("/")
+                if folder_name:
+                    new_folders.append(self._create_folder_object(folder_name))
+
+        new_files: list[dict] = []
+        if not self.folders_only:
+            for file_obj in files:
+                key = file_obj.get("Key", "")
+                if key not in session.matched_keys:
+                    session.matched_keys.add(key)
+                    filename = key[prefix_len:]
+                    if filename:
+                        new_files.append(self._create_file_object(filename, file_obj))
+
+        session.matched_folders.extend(new_folders)
+        session.matched_files.extend(new_files)
+        session.continuation_token = next_token
+        session.has_more = next_token is not None
+        session.is_scanning = False
+
+        self._preserve_position_on_update = is_loading_more
+        self._pending_append_items = (
+            new_files if (is_loading_more and not new_folders and new_files) else None
+        )
+        self.objects = self._build_session_ui_objects(session)
+
+        if is_loading_more:
+            self.is_loading_more = False
+        else:
+            self.is_loading = False
+            if session.match_count > 0:
+                self.call_after_refresh(self._focus_first_item)
+
+        if next_token is not None and self.current_bucket:
+            effective_prefix = f"{self.current_prefix}{session.query.server_prefix}"
+            self._prefetch_next_page(self.current_bucket, effective_prefix, next_token)
+
+        self._cache_filter_session(session)
+        self._update_filter_status()
+        self._update_scan_more_banner()
+
+    def _start_streaming_scan(self, parsed: ObjectFilterQuery) -> None:
+        """Start a bounded, cancellable streaming filter scan (with optional S3 prefix pushdown)."""
+        self._cancel_active_filter_scan()
+        self._clear_all_selections()
+        session = FilterSession(
+            query=parsed,
+            mode="streaming_scan",
+            generation=self._filter_generation,
+        )
+        self._filter_session = session
+
+        if not parsed.server_prefix:
+            # Seed matches from already-loaded base pages so page 1 is never re-fetched from S3.
+            for folder_obj in self._unsorted_folder_objects:
+                if session.match_count >= OBJECT_FILTER_MAX_MATCHES:
+                    session.capped = True
+                    break
+                if parsed.matches_key(folder_obj["key"], folder_obj.get("key_lower")):
+                    session.matched_keys.add(f"{self.current_prefix}{folder_obj['key']}/")
+                    session.matched_folders.append(folder_obj)
+            if not session.capped:
+                for file_obj in self._unsorted_file_objects:
+                    if session.match_count >= OBJECT_FILTER_MAX_MATCHES:
+                        session.capped = True
+                        break
+                    if parsed.matches_key(file_obj["key"], file_obj.get("key_lower")):
+                        session.matched_keys.add(f"{self.current_prefix}{file_obj['key']}")
+                        session.matched_files.append(file_obj)
+
+            session.scanned_items = len(self._unsorted_folder_objects) + len(
+                self._unsorted_file_objects
+            )
+            session.scanned_pages = 1
+            session.continuation_token = self._continuation_token
+            session.has_more = self._continuation_token is not None
+        else:
+            # Prefix pushdown narrows the S3 keyspace directly from page 1 of current_prefix + server_prefix.
+            session.continuation_token = None
+            session.has_more = True
+            session.scanned_items = 0
+            session.scanned_pages = 0
+
+        self._preserve_position_on_update = False
+        self._pending_append_items = None
+        self.objects = self._build_session_ui_objects(session)
+        self._update_filter_status()
+        self._update_scan_more_banner()
+
+        if session.has_more and not session.capped:
+            self._continue_streaming_scan()
+
+    def _continue_streaming_scan(self) -> None:
+        """Scan the next bounded batch of S3 pages (up to MAX_PAGES or MATCH_BATCH matches)."""
+        session = self._filter_session
+        if (
+            session is None
+            or session.mode != "streaming_scan"
+            or session.is_scanning
+            or session.capped
+            or not session.has_more
+        ):
+            return
+
+        session.stopped_by_user = False
+        session.cancel_event = threading.Event()
+        self._filter_generation += 1
+        session.generation = self._filter_generation
+        session.is_scanning = True
+        self.is_loading_more = True
+        self._update_filter_status()
+        self._update_scan_more_banner()
+
+        app = self.app
+        bucket = self.current_bucket
+        base_prefix = self.current_prefix
+        start_token = session.continuation_token
+        cancel_event = session.cancel_event
+        generation = session.generation
+        remaining_cap = max(0, OBJECT_FILTER_MAX_MATCHES - session.match_count)
+        S3.submit_background(
+            self._run_streaming_scan_step,
+            session,
+            start_token,
+            remaining_cap,
+            cancel_event,
+            generation,
+            app,
+            bucket,
+            base_prefix,
+        )
+
+    def _run_streaming_scan_step(
+        self,
+        session: FilterSession,
+        start_token: str | None,
+        remaining_cap: int,
+        cancel_event: threading.Event,
+        generation: int,
+        app,
+        bucket: str,
+        base_prefix: str,
+    ) -> None:
+        """Background worker that streams S3 pages, keeping only matches in memory."""
+        query = session.query
+        effective_prefix = f"{base_prefix}{query.server_prefix}"
+        prefix_len = len(base_prefix)
+        token = start_token
+        next_token = token
+        pages_in_step = 0
+        new_matches_in_step = 0
+        reached_cap = remaining_cap <= 0
+        first_page = True
+        pending_folders: list[tuple[str, dict]] = []
+        pending_files: list[tuple[str, dict]] = []
+        pending_scanned = 0
+        pending_pages = 0
+        last_flush = time.monotonic()
+
+        try:
+            while (
+                pages_in_step < OBJECT_FILTER_SCAN_MAX_PAGES
+                and new_matches_in_step < OBJECT_FILTER_SCAN_MATCH_BATCH
+                and not reached_cap
+            ):
+                if cancel_event.is_set():
+                    break
+
+                response = None
+                if first_page and token is not None and not query.server_prefix:
+                    response = listing_cache.get_prefetched_page(bucket, base_prefix, token)
+                first_page = False
+
+                if response is None:
+                    response = S3.list_objects_for_prefix_paginated(
+                        bucket_name=bucket,
+                        prefix=effective_prefix,
+                        max_keys=OBJECT_LIST_PAGE_SIZE,
+                        continuation_token=token,
+                    )
+
+                if cancel_event.is_set():
+                    break
+
+                page_folders: list[tuple[str, dict]] = []
+                page_files: list[tuple[str, dict]] = []
+                page_scanned = 0
+
+                for folder in response["folders"]:
+                    page_scanned += 1
+                    folder_prefix = folder.get("Prefix", "")
+                    folder_name = folder_prefix[prefix_len:].rstrip("/")
+                    if folder_name and query.matches_key(folder_name):
+                        if new_matches_in_step + len(page_folders) >= remaining_cap:
+                            reached_cap = True
+                            break
+                        page_folders.append(
+                            (folder_prefix, self._create_folder_object(folder_name))
+                        )
+
+                if not reached_cap and not self.folders_only:
+                    for file_obj in response["files"]:
+                        page_scanned += 1
+                        key = file_obj.get("Key", "")
+                        filename = key[prefix_len:]
+                        if filename and query.matches_key(filename):
+                            if (
+                                new_matches_in_step + len(page_folders) + len(page_files)
+                                >= remaining_cap
+                            ):
+                                reached_cap = True
+                                break
+                            page_files.append((key, self._create_file_object(filename, file_obj)))
+
+                pages_in_step += 1
+                new_matches_in_step += len(page_folders) + len(page_files)
+                next_token = response["continuation_token"]
+                token = next_token
+
+                pending_folders.extend(page_folders)
+                pending_files.extend(page_files)
+                pending_scanned += page_scanned
+                pending_pages += 1
+
+                now = time.monotonic()
+                should_flush = (
+                    pages_in_step == 1
+                    or next_token is None
+                    or reached_cap
+                    or (now - last_flush) >= 0.04
+                )
+                if should_flush:
+                    batch_folders = pending_folders
+                    batch_files = pending_files
+                    batch_scanned = pending_scanned
+                    batch_pages = pending_pages
+                    pending_folders = []
+                    pending_files = []
+                    pending_scanned = 0
+                    pending_pages = 0
+                    last_flush = now
+                    dispatch_to_ui(
+                        app,
+                        lambda pf=batch_folders, pfl=batch_files, ps=batch_scanned, pp=batch_pages, nt=next_token, rc=reached_cap: self._on_streaming_scan_page(
+                            session,
+                            pf,
+                            pfl,
+                            ps,
+                            nt,
+                            rc,
+                            pages_delta=pp,
+                            generation=generation,
+                            cancel_event=cancel_event,
+                        ),
+                    )
+
+                if next_token is None:
+                    break
+
+            if pending_pages > 0 and not cancel_event.is_set():
+                dispatch_to_ui(
+                    app,
+                    lambda pf=pending_folders, pfl=pending_files, ps=pending_scanned, pp=pending_pages, nt=next_token, rc=reached_cap: self._on_streaming_scan_page(
+                        session,
+                        pf,
+                        pfl,
+                        ps,
+                        nt,
+                        rc,
+                        pages_delta=pp,
+                        generation=generation,
+                        cancel_event=cancel_event,
+                    ),
+                )
+
+            dispatch_to_ui(
+                app,
+                lambda nt=next_token, rc=reached_cap: self._on_streaming_scan_step_done(
+                    session, nt, rc, generation=generation, cancel_event=cancel_event
+                ),
+            )
+        except Exception as error:
+            if cancel_event.is_set():
+                return
+            captured = error
+            dispatch_to_ui(
+                app,
+                lambda: self._on_filter_session_error(session, captured, generation=generation),
+            )
+
+    def _on_streaming_scan_page(
+        self,
+        session: FilterSession,
+        page_folders: list[tuple[str, dict]],
+        page_files: list[tuple[str, dict]],
+        page_scanned: int,
+        next_token: str | None,
+        reached_cap: bool,
+        *,
+        pages_delta: int = 1,
+        generation: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        """Merge one progressively streamed batch of matches into the virtualized list."""
+        expected_gen = session.generation if generation is None else generation
+        effective_cancel = session.cancel_event if cancel_event is None else cancel_event
+        if (
+            self._filter_session is not session
+            or expected_gen != self._filter_generation
+            or effective_cancel.is_set()
+        ):
+            return
+
+        added_folders: list[dict] = []
+        for folder_prefix, folder_obj in page_folders:
+            if folder_prefix not in session.matched_keys:
+                session.matched_keys.add(folder_prefix)
+                session.matched_folders.append(folder_obj)
+                added_folders.append(folder_obj)
+
+        added_files: list[dict] = []
+        for key, file_obj in page_files:
+            if key not in session.matched_keys:
+                session.matched_keys.add(key)
+                session.matched_files.append(file_obj)
+                added_files.append(file_obj)
+
+        session.scanned_items += page_scanned
+        session.scanned_pages += pages_delta
+        session.continuation_token = next_token
+        session.has_more = next_token is not None
+        if reached_cap or session.match_count >= OBJECT_FILTER_MAX_MATCHES:
+            session.capped = True
+
+        if added_folders or added_files:
+            had_items = bool(self.objects)
+            self._preserve_position_on_update = had_items
+            self._pending_append_items = (
+                added_files if (had_items and not added_folders and added_files) else None
+            )
+            self.objects = self._build_session_ui_objects(session)
+
+        self._update_filter_status()
+
+    def _on_streaming_scan_step_done(
+        self,
+        session: FilterSession,
+        next_token: str | None,
+        reached_cap: bool,
+        *,
+        generation: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        """Finalize one bounded streaming-scan step and expose the resume banner if needed."""
+        expected_gen = session.generation if generation is None else generation
+        effective_cancel = session.cancel_event if cancel_event is None else cancel_event
+        if (
+            self._filter_session is not session
+            or expected_gen != self._filter_generation
+        ):
+            return
+
+        session.is_scanning = False
+        self.is_loading_more = False
+        if not effective_cancel.is_set():
+            session.continuation_token = next_token
+            session.has_more = next_token is not None
+            if reached_cap or session.match_count >= OBJECT_FILTER_MAX_MATCHES:
+                session.capped = True
+            self._cache_filter_session(session)
+
+        self._update_filter_status()
+        self._update_scan_more_banner()
+        self._refresh_bindings_safe()
+
+    def _on_filter_session_error(
+        self,
+        session: FilterSession,
+        error: Exception,
+        *,
+        generation: int | None = None,
+    ) -> None:
+        """Handle S3 errors during a server-prefix or streaming-scan session."""
+        expected_gen = session.generation if generation is None else generation
+        if (
+            self._filter_session is not session
+            or expected_gen != self._filter_generation
+        ):
+            return
+        session.is_scanning = False
+        self.is_loading = False
+        self.is_loading_more = False
+        self.notify(f"Error filtering objects: {error}", severity="error")
+        self._update_filter_status()
+        self._update_scan_more_banner()
 
     def jump_to_s3_path(self, bucket: str, prefix: str = "") -> None:
         """Jump directly to a bucket and prefix via server-side S3 listing."""
@@ -1217,84 +2116,6 @@ class ObjectList(Static):
             ),
         ]
 
-    def get_contextual_browse_actions(self) -> list:
-        """Return contextually valid actions when browsing without checkbox selection."""
-        from s3ranger.ui.modals.actions_modal import ObjectAction
-
-        if self.folders_only or not self.current_bucket:
-            return []
-
-        target = self._get_single_target_object()
-        actions: list[ObjectAction] = []
-        if target is not None:
-            actions.append(
-                ObjectAction(
-                    action="toggle_selection",
-                    key="space",
-                    key_display="space",
-                    label="Select",
-                    description="Select highlighted item",
-                )
-            )
-        actions.append(
-            ObjectAction(
-                action="upload",
-                key="u",
-                key_display="u",
-                label="Upload",
-                description="Upload files to current prefix",
-            )
-        )
-        if target is not None:
-            actions.append(
-                ObjectAction(
-                    action="copy_url",
-                    key="y",
-                    key_display="y",
-                    label="Copy URL",
-                    description="Copy S3 URI, HTTPS, or presigned URL",
-                )
-            )
-            if not target.get("is_folder"):
-                actions.append(
-                    ObjectAction(
-                        action="inspect_object",
-                        key="i",
-                        key_display="i",
-                        label="Info",
-                        description="Inspect/edit metadata and tags",
-                    )
-                )
-        actions.extend(
-            [
-                ObjectAction(
-                    action="toggle_filter",
-                    key="ctrl+f",
-                    key_display="^f",
-                    label="Filter",
-                    description="Filter objects or jump to prefix",
-                ),
-                ObjectAction(
-                    action="show_sort_overlay",
-                    key="ctrl+s",
-                    key_display="^s",
-                    label="Sort",
-                    description="Sort objects by column",
-                ),
-            ]
-        )
-        if any(obj.get("key") != PARENT_DIR_KEY for obj in self.objects):
-            actions.append(
-                ObjectAction(
-                    action="select_all",
-                    key="ctrl+a",
-                    key_display="^a",
-                    label="Select All",
-                    description="Select all items in current view",
-                )
-            )
-        return actions
-
     def get_actions_modal_title(self) -> str:
         """Build a concise contextual header title for ActionsModal."""
         if self.selected_count > 1:
@@ -1306,22 +2127,15 @@ class ObjectList(Static):
                 if len(name) > 36:
                     name = name[:33] + "..."
                 return f"Actions — {name}"
-        location = self.get_current_s3_location() or ""
-        if len(location) > 36:
-            location = location[:33] + "..."
-        return f"Actions — {location}" if location else "Actions"
+        return "Actions"
 
     def action_open_actions(self) -> None:
-        """Open the contextual Actions popup modal."""
-        if self.folders_only or not self.current_bucket:
-            self.notify("Open a bucket to see available actions", severity="warning")
+        """Open the contextual Actions popup modal for selected item(s)."""
+        if self.folders_only or not self.current_bucket or self.selected_count <= 0:
+            self.notify("Select one or more items with Space to open actions", severity="warning")
             return
 
-        actions = (
-            self.get_contextual_selection_actions()
-            if self.selected_count > 0
-            else self.get_contextual_browse_actions()
-        )
+        actions = self.get_contextual_selection_actions()
 
         def on_action_selected(action_name: str | None) -> None:
             if not action_name:
@@ -1359,15 +2173,16 @@ class ObjectList(Static):
         )
 
     def action_inspect_object(self) -> None:
-        """Open the Object Metadata, Properties & Tags Inspector modal."""
+        """Open the Object Metadata, Properties & Tags Inspector modal for one selected file."""
         if not self.current_bucket or self.is_loading or self.folders_only:
             self.notify("Select a file to inspect", severity="warning")
             return
-        if self.selected_count > 1:
-            self.notify("Select a single file to inspect", severity="warning")
+        selected_objects = self.get_selected_objects()
+        if len(selected_objects) != 1:
+            self.notify("Select a single file with Space to inspect", severity="warning")
             return
-        obj = self._get_single_target_object()
-        if not obj or obj.get("is_folder"):
+        obj = selected_objects[0]
+        if obj.get("is_folder"):
             self.notify("Inspector is available only for files", severity="warning")
             return
         full_key = f"{self.current_prefix}{obj['key']}"
@@ -1480,8 +2295,13 @@ class ObjectList(Static):
             self.notify("No object selected for deletion", severity="error")
             return
 
-        actual_items = [obj for obj in self.objects if obj.get("key") != PARENT_DIR_KEY]
-        deleting_all = len(selected_objects) >= len(actual_items)
+        has_unloaded_or_filtered = (
+            self.has_more_objects
+            or bool(self.filter_text)
+            or self._filter_session is not None
+        )
+        actual_items = [obj for obj in self._unsorted_objects if obj.get("key") != PARENT_DIR_KEY]
+        deleting_all = not has_unloaded_or_filtered and len(selected_objects) >= len(actual_items)
 
         def on_delete_result(result: bool) -> None:
             if result:
@@ -1537,7 +2357,12 @@ class ObjectList(Static):
                 self.refresh_objects()
             self.call_later(self.focus_list)
 
-        self.app.push_screen(RenameModal(s3_uri, is_folder, self.objects), on_rename_result)
+        existing_objects = (
+            self._unsorted_objects
+            if self._filter_session is None
+            else self._unsorted_objects + self.objects
+        )
+        self.app.push_screen(RenameModal(s3_uri, is_folder, existing_objects), on_rename_result)
 
     def action_move(self) -> None:
         """Move selected items to a different location."""
@@ -1601,7 +2426,10 @@ class ObjectList(Static):
                 self.sort_column = column_index
                 self.sort_ascending = False
 
-            self.objects = self._apply_filter_and_sort(self._unsorted_objects)
+            if self._filter_session is not None:
+                self.objects = self._build_session_ui_objects(self._filter_session)
+            else:
+                self.objects = self._apply_filter_and_sort(self._unsorted_objects)
             self._update_header_sort_indicators()
 
     def _update_header_sort_indicators(self) -> None:
@@ -1626,8 +2454,16 @@ class ObjectList(Static):
         if not objects or column_index is None:
             return objects
 
-        parent_dir = [obj for obj in objects if obj.get("key") == PARENT_DIR_KEY]
-        other_objects = [obj for obj in objects if obj.get("key") != PARENT_DIR_KEY]
+        if objects[0].get("key") == PARENT_DIR_KEY:
+            parent_dir = [objects[0]]
+            other_objects = objects[1:]
+        else:
+            parent_dir = [obj for obj in objects if obj.get("key") == PARENT_DIR_KEY]
+            other_objects = (
+                [obj for obj in objects if obj.get("key") != PARENT_DIR_KEY]
+                if parent_dir
+                else objects
+            )
 
         if not other_objects:
             return objects
@@ -1648,19 +2484,18 @@ class ObjectList(Static):
         else:
             sorted_objects = other_objects
 
-        return parent_dir + sorted_objects
+        return parent_dir + sorted_objects if parent_dir else sorted_objects
 
     def _get_name_sort_key(self, obj: dict) -> tuple:
         """Get sort key for name column - folders first, then files."""
-        is_folder = obj.get("is_folder", False)
-        name = obj.get("key_lower") or obj.get("key", "").lower()
-        return (not is_folder, name)
+        return (not obj.get("is_folder", False), obj.get("key_lower") or obj.get("key", "").lower())
 
     def _get_type_sort_key(self, obj: dict) -> tuple:
         """Get sort key for type column."""
-        is_folder = obj.get("is_folder", False)
-        type_str = obj.get("type", "").lower()
-        return (not is_folder, type_str)
+        type_str = obj.get("type", "")
+        if type_str and not type_str.islower():
+            type_str = type_str.lower()
+        return (not obj.get("is_folder", False), type_str)
 
     def _get_modified_sort_key(self, obj: dict) -> tuple:
         """Get sort key for modified column."""
@@ -1749,23 +2584,29 @@ class ObjectList(Static):
             pass
 
     def action_clear_selection(self) -> None:
-        """Close active object filter/search first; otherwise clear checkbox selections."""
+        """Stop an active scan first, then close the filter bar, or else clear selections."""
+        session = self._filter_session
+        if session is not None and session.is_scanning:
+            session.cancel_event.set()
+            session.is_scanning = False
+            session.stopped_by_user = True
+            self.is_loading = False
+            self.is_loading_more = False
+            self._update_filter_status()
+            self._update_scan_more_banner()
+            self._refresh_bindings_safe()
+            return
+
         filter_bar_visible = False
         try:
             filter_bar_visible = self.query_one("#object-filter-bar", Horizontal).display
         except Exception:
             pass
 
-        if filter_bar_visible or self.filter_text or self._server_search_prefix:
-            had_server_search = bool(self._server_search_prefix)
+        if filter_bar_visible or self.filter_text or session is not None:
             self._reset_filter_state(hide=True)
-            if had_server_search and self.current_bucket:
-                self._clear_selection()
-                self.is_loading = True
-                self._load_bucket_objects()
-            else:
-                self.objects = self._apply_filter_and_sort(self._unsorted_objects)
-                self._focus_first_item()
+            self._restore_base_objects()
+            self._focus_first_item()
             return
 
         self._clear_all_selections()

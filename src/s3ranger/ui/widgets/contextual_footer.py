@@ -12,6 +12,7 @@ COMPACT_WIDTH_THRESHOLD = 100
 
 _BROWSE_PRIORITY: tuple[str, ...] = (
     "toggle_selection",
+    "select_all",
     "upload",
     "toggle_filter",
     "focus_filter",
@@ -21,7 +22,7 @@ _BROWSE_PRIORITY: tuple[str, ...] = (
     "open_switcher",
     "quit",
 )
-_BROWSE_PINNED: tuple[str, ...] = ("open_actions", "help")
+_BROWSE_PINNED: tuple[str, ...] = ("help",)
 
 
 def _footer_key_width(key_display: str, description: str, *, compact: bool) -> int:
@@ -161,20 +162,29 @@ class ContextualFooter(Footer):
         badge_width = len(badge_text) + 3
         actions = object_list.get_contextual_selection_actions()
 
-        # Reserve pinned 'a Actions'/'a +N more' and 'esc Clear' first so they never clip.
-        actions_slot_width = _footer_key_width("a", "Actions", compact=compact)
         clear_slot_width = _footer_key_width("esc", "Clear", compact=compact)
-        remaining = max(0, budget - badge_width - actions_slot_width - clear_slot_width)
+        total_actions_width = sum(
+            _footer_key_width(item.key_display, item.label, compact=compact)
+            for item in actions
+        )
 
-        fitted = []
-        for item in actions:
-            item_width = _footer_key_width(item.key_display, item.label, compact=compact)
-            if item_width <= remaining:
-                fitted.append(item)
-                remaining -= item_width
-
-        overflow = len(actions) - len(fitted)
-        actions_label = f"+{overflow} more" if overflow > 0 else "Actions"
+        if badge_width + total_actions_width + clear_slot_width <= budget:
+            # Every valid action already fits in the footer; omit the Actions submenu key.
+            fitted = actions
+            overflow = 0
+        else:
+            # Reserve pinned 'a +N more' and 'esc Clear' first so they never clip.
+            actions_slot_width = _footer_key_width(
+                "a", f"+{len(actions)} more", compact=compact
+            )
+            remaining = max(0, budget - badge_width - actions_slot_width - clear_slot_width)
+            fitted = []
+            for item in actions:
+                item_width = _footer_key_width(item.key_display, item.label, compact=compact)
+                if item_width <= remaining:
+                    fitted.append(item)
+                    remaining -= item_width
+            overflow = len(actions) - len(fitted)
 
         yield Static(badge_text, id="footer-selection-badge", markup=False)
         for item in fitted:
@@ -187,14 +197,15 @@ class ContextualFooter(Footer):
                 tooltip=item.description,
             )
 
-        yield self._make_footer_key(
-            "a",
-            "a",
-            actions_label,
-            "open_actions",
-            compact=compact,
-            tooltip="Open contextual actions menu",
-        )
+        if overflow > 0:
+            yield self._make_footer_key(
+                "a",
+                "a",
+                f"+{overflow} more",
+                "open_actions",
+                compact=compact,
+                tooltip="Open contextual actions menu",
+            )
         yield self._make_footer_key(
             "escape",
             "esc",

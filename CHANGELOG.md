@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Pagination-aware object list filtering for large S3 buckets ([#67](https://github.com/Sharashchandra/s3ranger/issues/67)):
+  - Glob wildcards (`*`, `?`) and explicit prefix syntax (`^prefix` / `prefix*`) with automatic S3 `Prefix` pushdown for leading literals (e.g., `2026-*.parquet` pushes `2026-` to S3 `ListObjectsV2`)
+  - Bounded, cancellable streaming scans for arbitrary substring and wildcard queries across unloaded pages — discarding non-matches per page for `O(matches)` memory, pausing after 10 pages (10,000 keys) or 200 new matches, and resuming via `Ctrl+n`, `Enter`, banner click, or scrolling past 80%
+  - Hard 10,000-match memory ceiling and clickable scan-more banner (`#object-filter-more-banner`)
+  - Honest partial-result status badges (`matched/total+ loaded · Enter: scan/S3 prefix`) and two-stage `Esc` (first stops an active scan while keeping found matches, second closes the filter and restores the base prefix in `O(1)` with zero S3 calls)
+
+### Changed
+
+- 10x UI responsiveness and multi-layer in-memory caching across virtualized lists, filtering, and modals:
+  - Virtual list fast paths: ASCII/icon display-width & cropping fast paths, hoisted uniform-height geometry rebuilds with lazy offset tables, pre-compiled frozen Rich `Style` tuples and cached padding strips for near-zero per-frame allocations, and memoized object column layout resolution
+  - Incremental local filter narrowing for `ObjectList` and `BucketList`, direct `key_lower` matching for substring/prefix/suffix/regex filters, faster object transformation and sorting, coalesced 40 ms UI updates during streaming S3 scans, and elimination of redundant footer refreshes on filter keystrokes
+  - Bounded in-memory TTL/LRU caches in `S3ListingCache` for S3 filter/scan results (128 entries), object metadata & tags (128 entries, invalidated on edit or prefix mutation), and decoded/indexed text previews (32 MiB byte cap, max 16 entries, invalidated on mutation), plus `stat`-keyed AWS profile discovery caching, memoized filter query parsing, and shared background pool reuse in `ObjectInfoModal`
+- Promoted `Ctrl+a` (`Select All`) directly into the browse-mode contextual footer and only show the `Actions` overflow menu (`a +N more`) in selection mode when valid actions exceed the terminal width (removing redundant `a Actions` whenever all shortcuts already fit, as well as browse-level `Upload`, `Sort`, `Filter`, `Select`, and `Select All` entries)
+- Required an explicit single-file selection with `Space` before inspecting metadata and tags with `i`
+- Extended the object filter input across the full bar width, removed keyboard shortcut hints from the filter bar, and added a mouse-clickable `Enter` button at the end of `#object-filter-bar`
+
+### Fixed
+
+- Fixed bottom border clipping on the object filter text input (`#object-filter-input`) while keeping `#object-filter-bar` at its existing 3-row height
+- Fixed editing the object filter input after a server-side prefix search so follow-up edits immediately re-filter locally and allow running new server queries
+- Fixed deleting all visible filtered or first-page items so it no longer navigates up to the parent prefix when unmatched or unloaded objects remain
+- Fixed `Ctrl+r` while `#object-filter-input` is focused to refresh the object list instead of the bucket list
+- Prevented sparse local filters on paginated prefixes from triggering unintended background pagination fetches
+
 ## [1.5.0] - 2026-12-17
 
 ### Added

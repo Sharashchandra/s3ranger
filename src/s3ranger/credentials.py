@@ -2,6 +2,11 @@ import configparser
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import threading
+
+_profiles_cache_lock = threading.Lock()
+_profiles_cache_key: tuple[tuple[str, int, int], tuple[str, int, int]] | None = None
+_profiles_cache_value: tuple[str, ...] = ()
 
 
 @dataclass
@@ -121,17 +126,33 @@ def resolve_credentials(
     return chain.resolve(context)
 
 
+def _file_signature(path: Path) -> tuple[str, int, int]:
+    """Return ``(path_str, mtime_ns, size)`` for stat-based cache invalidation."""
+    try:
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path), -1, -1)
+
+
 def list_available_aws_profiles() -> list[str]:
-    """Discover available AWS profile names from shared credentials and config files."""
-    profiles: set[str] = set()
+    """Discover available AWS profile names from shared credentials and config files (stat-cached)."""
+    global _profiles_cache_key, _profiles_cache_value
+
     cred_path = Path(
         os.environ.get("AWS_SHARED_CREDENTIALS_FILE") or (Path.home() / ".aws" / "credentials")
     )
     cfg_path = Path(
         os.environ.get("AWS_CONFIG_FILE") or (Path.home() / ".aws" / "config")
     )
+    cache_key = (_file_signature(cred_path), _file_signature(cfg_path))
 
-    if cred_path.is_file():
+    with _profiles_cache_lock:
+        if _profiles_cache_key == cache_key:
+            return list(_profiles_cache_value)
+
+    profiles: set[str] = set()
+    if cache_key[0][1] != -1:
         parser = configparser.ConfigParser()
         try:
             parser.read(cred_path)
@@ -142,7 +163,7 @@ def list_available_aws_profiles() -> list[str]:
         except Exception:
             pass
 
-    if cfg_path.is_file():
+    if cache_key[1][1] != -1:
         parser = configparser.ConfigParser()
         try:
             parser.read(cfg_path)
@@ -157,4 +178,10 @@ def list_available_aws_profiles() -> list[str]:
 
     profiles.add("default")
     ordered = sorted(p for p in profiles if p != "default")
-    return ["default", *ordered]
+    result = ("default", *ordered)
+
+    with _profiles_cache_lock:
+        _profiles_cache_key = cache_key
+        _profiles_cache_value = result
+
+    return list(result)

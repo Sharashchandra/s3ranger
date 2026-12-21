@@ -1414,13 +1414,13 @@ S3Ranger.compact .object-size-header {
     height: 3;
     width: 100%;
     background: $background;
-    border-bottom: solid $primary 50%;
     display: none;
     align: left middle;
 }
 
 #object-filter-input {
     width: 1fr;
+    height: 3;
     background: $background;
     border: solid $primary 50%;
     color: $foreground;
@@ -1437,10 +1437,55 @@ S3Ranger.compact .object-size-header {
 
 #object-filter-status {
     width: auto;
-    min-width: 10;
+    height: 3;
     padding: 0 1;
     color: $secondary;
     content-align: right middle;
+    text-wrap: nowrap;
+    display: none;
+}
+
+#object-filter-submit {
+    width: auto;
+    min-width: 9;
+    height: 3;
+    margin-left: 1;
+    padding: 0;
+    background: $background;
+    border: solid $primary 50%;
+    color: $foreground;
+    text-style: none;
+    display: none;
+}
+
+#object-filter-submit:hover,
+#object-filter-submit:focus {
+    background: $background;
+    background-tint: $foreground 5%;
+    border: solid $primary;
+    color: $primary;
+    text-style: bold;
+}
+
+#object-filter-submit.-active {
+    background: $background;
+    border: solid $primary;
+    color: $primary;
+}
+
+#object-filter-more-banner {
+    height: auto;
+    width: 100%;
+    content-align: center middle;
+    background: $surface;
+    border-top: solid $primary 50%;
+    color: $primary;
+    padding: 0 1;
+    display: none;
+}
+
+#object-filter-more-banner:hover {
+    background: $primary 25%;
 }
 
 /* ====================================

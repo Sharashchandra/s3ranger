@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, TypeGuard, cast
 
 from rich.cells import cell_len
@@ -31,10 +32,43 @@ CHECKBOX_CHECKED = "[✓]"
 CHECKBOX_UNCHECKED = "[ ]"
 
 
+FOLDER_ICON = "📁"
+
+
+def _fast_cell_len(text: str) -> int:
+    """Compute terminal cell width with a C-level fast path for printable ASCII."""
+    if text.isascii() and text.isprintable():
+        return len(text)
+    return cell_len(text)
+
+
+def _prefixed_name_cell_len(name: str, is_folder: bool) -> int:
+    """Compute display cell width of ``📁 {name}`` / ``📄 {name}`` without allocating strings."""
+    if name.isascii() and name.isprintable():
+        return 3 + len(name)
+    return cell_len(format_folder_display_text(name) if is_folder else f"{FILE_ICON} {name}")
+
+
 def _crop_cells(text: str, width: int) -> tuple[str, int]:
     """Crop ``text`` to at most ``width`` cells and return ``(cropped, remaining_pad)``."""
     if width <= 0:
         return "", 0
+    if text.isascii() and text.isprintable():
+        n = len(text)
+        if n <= width:
+            return text, width - n
+        return text[:width], 0
+    if len(text) >= 2 and (text[0] == FILE_ICON or text[0] == FOLDER_ICON) and text[1] == " ":
+        rest = text[2:]
+        if rest.isascii() and rest.isprintable():
+            total = 3 + len(rest)
+            if total <= width:
+                return text, width - total
+            if width < 2:
+                return "", width
+            if width == 2:
+                return text[0], 0
+            return text[: width - 1], 0
     cur = cell_len(text)
     if cur <= width:
         return text, width - cur
@@ -73,7 +107,7 @@ def _wrap_text_to_width(text: str, width: int) -> list[str]:
     """Wrap plain text into lines matching Textual/Rich Label wrapping."""
     if width <= 0 or not text:
         return [""]
-    if cell_len(text) <= width and "\n" not in text:
+    if "\n" not in text and _fast_cell_len(text) <= width:
         return [text]
     return _wrap_plain(text, width) or [""]
 
@@ -138,6 +172,7 @@ def _wrap_plain(text: str, width: int) -> list[str]:
     return lines
 
 
+@lru_cache(maxsize=64)
 def _resolve_object_columns(
     row_width: int, *, show_checkbox: bool, compact: bool
 ) -> tuple[int, int, int, int, int, int]:
@@ -180,6 +215,15 @@ class _ThemePalette:
     secondary: str
     primary: str
     parent_bg: str
+    blank_parent: Style
+    # Bucket list row styles: (border, pad, name, meta)
+    bucket_hl: tuple[Style, Style, Style, Style]
+    bucket_hov: tuple[Style, Style, Style, Style]
+    bucket_norm: tuple[Style, Style, Style, Style]
+    # Object list row styles: (border, pad, key, meta, cb_unsel, cb_sel)
+    obj_hl: tuple[Style, Style, Style, Style, Style, Style]
+    obj_hov: tuple[Style, Style, Style, Style, Style, Style]
+    obj_norm: tuple[Style, Style, Style, Style, Style, Style]
 
 
 class VirtualListView(ListView, can_focus=True, can_focus_children=False):
@@ -199,6 +243,7 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         ScrollView.watch_scroll_x(cast(ScrollView, self), old_value, new_value)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        self._cached_scroll_y = int(new_value)
         ScrollView.watch_scroll_y(cast(ScrollView, self), old_value, new_value)
 
     def get_content_width(self, container: Size, viewport: Size) -> int:
@@ -246,14 +291,41 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         self._hovered_index: int | None = None
         self._layout_width: int = 0
         self._layout_compact: bool = False
-        self._palette_cache_key: tuple[str, bool, str] | None = None
+        self._palette_cache_key: tuple[str, bool] | None = None
         self._palette_cache: _ThemePalette | None = None
+        self._pad_strip_cache_key: tuple[int, tuple[str, bool] | None] | None = None
+        self._pad_strips: tuple[Strip, Strip, Strip] | None = None
+        self._cached_index: int | None = initial_index
+        self._cached_render_width: int | None = None
+        self._cached_render_size: Size | None = None
+        self._cached_scroll_y: int = 0
+        self._cached_has_focus: bool = False
+
+    @property
+    def is_uniform_height(self) -> bool:
+        """Return True if all current rows have uniform default height at the current layout."""
+        return (
+            self._uniform_height is not None
+            and self._layout_width == self._content_width()
+            and self._layout_compact == self._is_compact()
+        )
 
     def on_mount(self) -> None:
         self._refresh_scrollbars()
         if self._initial_index is not None and self._items:
             idx = self._initial_index if self._initial_index < len(self._items) else 0
             self.index = idx
+        self._cached_index = self.index
+        self._cached_has_focus = bool(self.has_focus)
+        self._cached_scroll_y = int(self.scroll_y)
+        self._cached_render_width = None
+
+    def watch_show_vertical_scrollbar(self, _value: bool) -> None:
+        self._cached_render_width = None
+
+    def watch_has_focus(self, _has_focus: bool) -> None:
+        self._cached_has_focus = bool(_has_focus)
+        super().watch_has_focus(_has_focus)
 
     def __len__(self) -> int:
         return len(self._items)
@@ -282,14 +354,14 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         return None
 
     def _get_palette(self) -> _ThemePalette:
-        theme_name = getattr(self.app, "theme", "") or ""
-        parent_bg_color = self.rich_style.bgcolor
-        parent_bg_hex = parent_bg_color.name if parent_bg_color is not None else ""
-        key = (theme_name, self.has_focus, parent_bg_hex)
+        app = self.app
+        theme_name = getattr(app, "theme", "") or ""
+        has_focus = self._cached_has_focus
+        key = (theme_name, has_focus)
         if self._palette_cache_key == key and self._palette_cache is not None:
             return self._palette_cache
 
-        variables = self.app.theme_variables if self.is_mounted else {}
+        variables = app.theme_variables if self.is_mounted else {}
         bg = variables.get("background", "#0d1117")
         surface = variables.get("surface", "#161b22")
         accent = variables.get("accent", "#58a6ff")
@@ -297,16 +369,26 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         secondary = variables.get("secondary", "#f0f6fc")
         primary = variables.get("primary", "#58a6ff")
 
-        if self.has_focus:
+        if has_focus:
             try:
                 bg_c = Color.parse(bg)
                 fg_c = Color.parse(foreground)
                 tinted = bg_c.blend(fg_c, 0.05)
                 parent_bg = tinted.hex
             except Exception:
-                parent_bg = parent_bg_hex or bg
+                parent_bg_color = self.rich_style.bgcolor
+                parent_bg = (
+                    parent_bg_color.name if parent_bg_color is not None else bg
+                )
         else:
             parent_bg = bg
+
+        hl_border = Style(color=accent, bgcolor=accent)
+        hl_pad = Style(bgcolor=accent)
+        hov_border = Style(color=parent_bg, bgcolor=surface)
+        hov_pad = Style(bgcolor=surface)
+        norm_border = Style(color=parent_bg, bgcolor=bg)
+        norm_pad = Style(bgcolor=bg)
 
         palette = _ThemePalette(
             bg=bg,
@@ -316,10 +398,69 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
             secondary=secondary,
             primary=primary,
             parent_bg=parent_bg,
+            blank_parent=Style(bgcolor=parent_bg),
+            bucket_hl=(
+                hl_border,
+                hl_pad,
+                Style(color=secondary, bgcolor=accent),
+                Style(color=secondary, bgcolor=accent),
+            ),
+            bucket_hov=(
+                hov_border,
+                hov_pad,
+                Style(color=foreground, bgcolor=surface),
+                Style(color=secondary, bgcolor=surface),
+            ),
+            bucket_norm=(
+                norm_border,
+                norm_pad,
+                Style(color=foreground, bgcolor=bg),
+                Style(color=secondary, bgcolor=bg),
+            ),
+            obj_hl=(
+                hl_border,
+                hl_pad,
+                Style(color=bg, bgcolor=accent),
+                Style(color=bg, bgcolor=accent),
+                Style(color=bg, bgcolor=accent),
+                Style(color=bg, bgcolor=accent),
+            ),
+            obj_hov=(
+                hov_border,
+                hov_pad,
+                Style(color=foreground, bgcolor=surface),
+                Style(color=secondary, bgcolor=surface),
+                Style(color=secondary, bgcolor=surface),
+                Style(color=primary, bgcolor=surface),
+            ),
+            obj_norm=(
+                norm_border,
+                norm_pad,
+                Style(color=foreground, bgcolor=bg),
+                Style(color=secondary, bgcolor=bg),
+                Style(color=secondary, bgcolor=bg),
+                Style(color=primary, bgcolor=bg),
+            ),
         )
         self._palette_cache_key = key
         self._palette_cache = palette
+        self._pad_strip_cache_key = None
         return palette
+
+    def _get_pad_strips(self, width: int, palette: _ThemePalette) -> tuple[Strip, Strip, Strip]:
+        """Return cached (highlighted, hovered, normal) padding row strips for ``width``."""
+        cache_key = (width, self._palette_cache_key)
+        if self._pad_strip_cache_key == cache_key and self._pad_strips is not None:
+            return self._pad_strips
+        spaces = " " * max(0, width - 1)
+        strips = (
+            Strip([Segment("│", palette.obj_hl[0]), Segment(spaces, palette.obj_hl[1])], width),
+            Strip([Segment("│", palette.obj_hov[0]), Segment(spaces, palette.obj_hov[1])], width),
+            Strip([Segment("│", palette.obj_norm[0]), Segment(spaces, palette.obj_norm[1])], width),
+        )
+        self._pad_strip_cache_key = cache_key
+        self._pad_strips = strips
+        return strips
 
     def _is_compact(self) -> bool:
         return bool(self.is_mounted and self.app.has_class("compact"))
@@ -441,6 +582,7 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         *,
         preserve_position: bool = False,
         append_only: list[dict[str, Any]] | None = None,
+        known_uniform: bool = False,
     ) -> None:
         """Replace or append logical items in O(1) DOM cost."""
         if preserve_position and append_only is not None and self._items:
@@ -452,7 +594,18 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         old_index = self.index
         self._items = list(items)
         self._hovered_index = None
-        self._rebuild_geometry()
+        if (
+            known_uniform
+            and self._items
+            and self._layout_width == self._content_width()
+            and self._layout_compact == self._is_compact()
+        ):
+            self._uniform_height = self.DEFAULT_ROW_HEIGHT
+            self._row_offsets = []
+            self._total_height = len(self._items) * self.DEFAULT_ROW_HEIGHT
+            self.virtual_size = Size(self._layout_width, self._total_height)
+        else:
+            self._rebuild_geometry()
 
         if not self._items:
             self.index = None
@@ -462,6 +615,7 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         elif self.index is not None and self.index >= len(self._items):
             self.index = len(self._items) - 1
 
+        self._cached_index = self.index
         self.refresh()
 
     def clear_items(self) -> None:
@@ -469,6 +623,7 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         self.set_items([])
 
     def watch_index(self, old_index: int | None, new_index: int | None) -> None:
+        self._cached_index = new_index
         if old_index is not None:
             self.refresh_row(old_index)
         if new_index is not None:
@@ -503,15 +658,18 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
             self.post_message(self.Selected(self, item, idx))
 
     def on_focus(self, _event: events.Focus) -> None:
+        self._cached_has_focus = True
         self._palette_cache_key = None
         self.refresh()
 
     def on_blur(self, _event: events.Blur) -> None:
+        self._cached_has_focus = False
         self._palette_cache_key = None
         self.refresh()
 
     def on_resize(self, _event: events.Resize) -> None:
         self._palette_cache_key = None
+        self._cached_render_width = None
         width = self._content_width()
         compact = self._is_compact()
         if width != self._layout_width or compact != self._layout_compact:
@@ -521,6 +679,7 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
     def notify_compact_changed(self) -> None:
         """Called by S3Ranger.on_resize when compact breakpoint changes."""
         self._palette_cache_key = None
+        self._cached_render_width = None
         self._rebuild_geometry()
         self.refresh()
 
@@ -561,16 +720,29 @@ class VirtualListView(ListView, can_focus=True, can_focus_children=False):
         return Strip.blank(width, self.rich_style)
 
     def render_line(self, y: int) -> Strip:
-        width = self.scrollable_content_region.width or self.size.width
+        size = self._size
+        width = self._cached_render_width
+        if width is None or self._cached_render_size != size:
+            width = self.scrollable_content_region.width or size.width
+            self._cached_render_width = width
+            self._cached_render_size = size
         if width <= 0:
             return Strip.blank(0)
         palette = self._get_palette()
-        abs_y = self.scroll_offset.y + y
-        hit = self._y_to_row(abs_y)
-        if hit is None:
-            return Strip.blank(width, Style(bgcolor=palette.parent_bg))
-        row_index, sub_y = hit
-        _, row_height = self._row_bounds(row_index)
+        abs_y = self._cached_scroll_y + y
+        uh = self._uniform_height
+        if uh is not None:
+            if abs_y < 0 or abs_y >= self._total_height:
+                return Strip.blank(width, palette.blank_parent)
+            row_index = abs_y // uh
+            sub_y = abs_y - row_index * uh
+            row_height = uh
+        else:
+            hit = self._y_to_row(abs_y)
+            if hit is None:
+                return Strip.blank(width, palette.blank_parent)
+            row_index, sub_y = hit
+            _, row_height = self._row_bounds(row_index)
         return self._render_row_line(row_index, sub_y, row_height, width, palette)
 
 
@@ -590,10 +762,46 @@ class VirtualBucketListView(VirtualListView):
     def _measure_row_height(self, item: dict[str, Any], width: int, compact: bool) -> int:
         inner_w = max(1, width - 3)
         name = item.get("name", "")
-        if cell_len(name) <= inner_w and "\n" not in name:
+        if "\n" not in name and _fast_cell_len(name) <= inner_w:
             return 4  # pad_top (1) + name (1) + meta (1) + pad_bottom (1)
         name_lines = len(_wrap_text_to_width(name, inner_w))
         return 3 + name_lines
+
+    def _rebuild_geometry(self) -> None:
+        width = self._content_width()
+        compact = self._is_compact()
+        self._layout_width = width
+        self._layout_compact = compact
+
+        items = self._items
+        if not items:
+            self._uniform_height = 4
+            self._row_offsets = [0]
+            self._total_height = 0
+            self.virtual_size = Size(width, 0)
+            return
+
+        inner_w = max(1, width - 3)
+        uniform = True
+        offsets: list[int] | None = None
+        total = 0
+        for idx, item in enumerate(items):
+            name = item.get("name", "")
+            if name.isascii() and name.isprintable() and len(name) <= inner_w:
+                h = 4
+            else:
+                h = self._measure_row_height(item, width, compact)
+            if h != 4 and uniform:
+                uniform = False
+                offsets = [i * 4 for i in range(idx + 1)]
+            total += h
+            if offsets is not None:
+                offsets.append(total)
+
+        self._uniform_height = 4 if uniform else None
+        self._row_offsets = offsets if offsets is not None else []
+        self._total_height = total
+        self.virtual_size = Size(width, total)
 
     def _render_row_line(
         self,
@@ -603,39 +811,25 @@ class VirtualBucketListView(VirtualListView):
         width: int,
         palette: _ThemePalette,
     ) -> Strip:
-        item = self._items[row_index]
-        is_highlighted = row_index == self.index
+        is_highlighted = row_index == self._cached_index
         is_hovered = row_index == self._hovered_index and not is_highlighted
 
-        if is_highlighted:
-            bg = palette.accent
-            border_fg = palette.accent
-            name_fg = palette.secondary
-            meta_fg = palette.secondary
-        elif is_hovered:
-            bg = palette.surface
-            border_fg = palette.parent_bg
-            name_fg = palette.foreground
-            meta_fg = palette.secondary
-        else:
-            bg = palette.bg
-            border_fg = palette.parent_bg
-            name_fg = palette.foreground
-            meta_fg = palette.secondary
-
-        border_style = Style(color=border_fg, bgcolor=bg)
-        pad_style = Style(bgcolor=bg)
-        inner_w = max(0, width - 3)
-
-        # Top or bottom padding row
+        # Top or bottom padding row -> O(1) cached Strip!
         if sub_y == 0 or sub_y == row_height - 1:
-            return Strip(
-                [
-                    Segment("│", border_style),
-                    Segment(" " * max(0, width - 1), pad_style),
-                ],
-                width,
-            )
+            pad_hl, pad_hov, pad_norm = self._get_pad_strips(width, palette)
+            if is_highlighted:
+                return pad_hl
+            return pad_hov if is_hovered else pad_norm
+
+        if is_highlighted:
+            border_style, pad_style, name_style, meta_style = palette.bucket_hl
+        elif is_hovered:
+            border_style, pad_style, name_style, meta_style = palette.bucket_hov
+        else:
+            border_style, pad_style, name_style, meta_style = palette.bucket_norm
+
+        item = self._items[row_index]
+        inner_w = max(0, width - 3)
 
         # Region metadata line (always second-to-last row)
         if sub_y == row_height - 2:
@@ -644,21 +838,24 @@ class VirtualBucketListView(VirtualListView):
                 Segment("│", border_style),
                 Segment(" ", pad_style),
             ]
-            _append_cell(segments, meta_text, inner_w, Style(color=meta_fg, bgcolor=bg), pad_style)
+            _append_cell(segments, meta_text, inner_w, meta_style, pad_style)
             if width >= 3:
                 segments.append(Segment(" ", pad_style))
             return Strip(segments, width)
 
         # Bucket name line(s)
         name = item.get("name", "")
-        name_lines = _wrap_text_to_width(name, max(1, inner_w))
-        line_idx = sub_y - 1
-        line_text = name_lines[line_idx] if line_idx < len(name_lines) else ""
+        if row_height == 4:
+            line_text = name
+        else:
+            name_lines = _wrap_text_to_width(name, max(1, inner_w))
+            line_idx = sub_y - 1
+            line_text = name_lines[line_idx] if line_idx < len(name_lines) else ""
         segments = [
             Segment("│", border_style),
             Segment(" ", pad_style),
         ]
-        _append_cell(segments, line_text, inner_w, Style(color=name_fg, bgcolor=bg), pad_style)
+        _append_cell(segments, line_text, inner_w, name_style, pad_style)
         if width >= 3:
             segments.append(Segment(" ", pad_style))
         return Strip(segments, width)
@@ -696,6 +893,7 @@ class VirtualObjectListView(VirtualListView):
         selected_keys: set[str] | None = None,
         preserve_position: bool = False,
         append_only: list[dict[str, Any]] | None = None,
+        known_uniform: bool = False,
     ) -> None:
         if selected_keys is not None:
             self._selected_keys = selected_keys
@@ -703,6 +901,7 @@ class VirtualObjectListView(VirtualListView):
             items,
             preserve_position=preserve_position,
             append_only=append_only,
+            known_uniform=known_uniform,
         )
 
     def _make_item(self, index: int) -> ListItem | None:
@@ -727,21 +926,83 @@ class VirtualObjectListView(VirtualListView):
         )
         key_pad_left = 0 if self._show_checkbox else 2
         key_content_w = max(1, key_w - key_pad_left - 1)  # right padding: 1
-        name_text = self._format_name(item)
+        key = item.get("key", "")
+        is_folder = item.get("is_folder", False)
         max_lines = 1
-        if cell_len(name_text) > key_content_w or "\n" in name_text:
+        if "\n" in key or _prefixed_name_cell_len(key, is_folder) > key_content_w:
+            name_text = self._format_name(item)
             max_lines = max(max_lines, len(_wrap_text_to_width(name_text, key_content_w)))
         ext_text = item.get("type", "")
-        if ext_w > 0 and cell_len(ext_text) > ext_w:
+        if ext_w > 0 and _fast_cell_len(ext_text) > ext_w:
             max_lines = max(max_lines, len(_wrap_text_to_width(ext_text, ext_w)))
-        if not compact:
+        if not compact and mod_w > 0:
             mod_text = item.get("modified", "")
-            if mod_w > 0 and cell_len(mod_text) > mod_w:
+            if _fast_cell_len(mod_text) > mod_w:
                 max_lines = max(max_lines, len(_wrap_text_to_width(mod_text, mod_w)))
         size_text = item.get("size", "")
-        if size_w > 0 and cell_len(size_text) > size_w:
+        if size_w > 0 and _fast_cell_len(size_text) > size_w:
             max_lines = max(max_lines, len(_wrap_text_to_width(size_text, size_w)))
         return 2 + max_lines
+
+    def _rebuild_geometry(self) -> None:
+        width = self._content_width()
+        compact = self._is_compact()
+        self._layout_width = width
+        self._layout_compact = compact
+
+        items = self._items
+        if not items:
+            self._uniform_height = 3
+            self._row_offsets = [0]
+            self._total_height = 0
+            self.virtual_size = Size(width, 0)
+            return
+
+        _cb_w, _cb_m, key_w, ext_w, mod_w, size_w = _resolve_object_columns(
+            width, show_checkbox=self._show_checkbox, compact=compact
+        )
+        key_pad_left = 0 if self._show_checkbox else 2
+        key_content_w = max(1, key_w - key_pad_left - 1)
+        max_ascii_key_len = key_content_w - 3
+
+        uniform = True
+        offsets: list[int] | None = None
+        total = 0
+        check_mod = not compact and mod_w > 0
+
+        for idx, item in enumerate(items):
+            key = item.get("key", "")
+            if len(key) <= max_ascii_key_len and key.isascii() and key.isprintable():
+                ext = item.get("type", "")
+                size_text = item.get("size", "")
+                if (
+                    (ext_w <= 0 or (len(ext) <= ext_w and ext.isascii()))
+                    and (size_w <= 0 or (len(size_text) <= size_w and size_text.isascii()))
+                ):
+                    if not check_mod:
+                        total += 3
+                        if offsets is not None:
+                            offsets.append(total)
+                        continue
+                    mod_text = item.get("modified", "")
+                    if len(mod_text) <= mod_w and mod_text.isascii():
+                        total += 3
+                        if offsets is not None:
+                            offsets.append(total)
+                        continue
+
+            h = self._measure_row_height(item, width, compact)
+            if h != 3 and uniform:
+                uniform = False
+                offsets = [i * 3 for i in range(idx + 1)]
+            total += h
+            if offsets is not None:
+                offsets.append(total)
+
+        self._uniform_height = 3 if uniform else None
+        self._row_offsets = offsets if offsets is not None else []
+        self._total_height = total
+        self.virtual_size = Size(width, total)
 
     def _render_row_line(
         self,
@@ -751,43 +1012,26 @@ class VirtualObjectListView(VirtualListView):
         width: int,
         palette: _ThemePalette,
     ) -> Strip:
-        obj = self._items[row_index]
-        key = obj.get("key", "")
-        is_highlighted = row_index == self.index
+        is_highlighted = row_index == self._cached_index
         is_hovered = row_index == self._hovered_index and not is_highlighted
-        is_selected = key != PARENT_DIR_KEY and key in self._selected_keys
+
+        # Top or bottom padding row -> O(1) cached Strip!
+        if sub_y == 0 or sub_y == row_height - 1:
+            pad_hl, pad_hov, pad_norm = self._get_pad_strips(width, palette)
+            if is_highlighted:
+                return pad_hl
+            return pad_hov if is_hovered else pad_norm
 
         if is_highlighted:
-            bg = palette.accent
-            border_fg = palette.accent
-            cb_fg = palette.bg
-            key_fg = palette.bg
-            meta_fg = palette.bg
+            border_style, pad_style, key_style, meta_style, cb_unsel, cb_sel = palette.obj_hl
         elif is_hovered:
-            bg = palette.surface
-            border_fg = palette.parent_bg
-            cb_fg = palette.primary if is_selected else palette.secondary
-            key_fg = palette.foreground
-            meta_fg = palette.secondary
+            border_style, pad_style, key_style, meta_style, cb_unsel, cb_sel = palette.obj_hov
         else:
-            bg = palette.bg
-            border_fg = palette.parent_bg
-            cb_fg = palette.primary if is_selected else palette.secondary
-            key_fg = palette.foreground
-            meta_fg = palette.secondary
+            border_style, pad_style, key_style, meta_style, cb_unsel, cb_sel = palette.obj_norm
 
-        border_style = Style(color=border_fg, bgcolor=bg)
-        pad_style = Style(bgcolor=bg)
-
-        # Top or bottom padding row
-        if sub_y == 0 or sub_y == row_height - 1:
-            return Strip(
-                [
-                    Segment("│", border_style),
-                    Segment(" " * max(0, width - 1), pad_style),
-                ],
-                width,
-            )
+        obj = self._items[row_index]
+        key = obj.get("key", "")
+        is_selected = key != PARENT_DIR_KEY and key in self._selected_keys
 
         compact = self._layout_compact
         cb_w, cb_margin, key_w, ext_w, mod_w, size_w = _resolve_object_columns(
@@ -804,7 +1048,9 @@ class VirtualObjectListView(VirtualListView):
         if self._show_checkbox:
             if line_idx == 0 and key != PARENT_DIR_KEY:
                 cb_str = CHECKBOX_CHECKED if is_selected else CHECKBOX_UNCHECKED
-                _append_cell(segments, cb_str, cb_w, Style(color=cb_fg, bgcolor=bg), pad_style)
+                _append_cell(
+                    segments, cb_str, cb_w, cb_sel if is_selected else cb_unsel, pad_style
+                )
             else:
                 segments.append(Segment(" " * cb_w, pad_style))
             segments.append(Segment(" " * cb_margin, pad_style))
@@ -813,23 +1059,27 @@ class VirtualObjectListView(VirtualListView):
         # Name column (with optional left pad when no checkbox, plus 1-col right pad)
         key_pad_left = 0 if self._show_checkbox else 2
         key_content_w = max(1, key_w - key_pad_left - 1)
-        name_text = self._format_name(obj)
-        if row_height == 3 and cell_len(name_text) <= key_content_w:
-            name_line = name_text if line_idx == 0 else ""
+        is_folder = obj.get("is_folder", False)
+        if row_height == 3 and _prefixed_name_cell_len(key, is_folder) <= key_content_w:
+            name_line = (
+                (format_folder_display_text(key) if is_folder else f"{FILE_ICON} {key}")
+                if line_idx == 0
+                else ""
+            )
         else:
+            name_text = self._format_name(obj)
             wrapped_name = _wrap_text_to_width(name_text, key_content_w)
             name_line = wrapped_name[line_idx] if line_idx < len(wrapped_name) else ""
         if key_pad_left > 0:
             segments.append(Segment(" " * key_pad_left, pad_style))
-        _append_cell(segments, name_line, key_content_w, Style(color=key_fg, bgcolor=bg), pad_style)
+        _append_cell(segments, name_line, key_content_w, key_style, pad_style)
         if key_w > key_pad_left + key_content_w:
             segments.append(Segment(" " * (key_w - key_pad_left - key_content_w), pad_style))
         used += key_w
 
         # Extension / Type column
-        meta_style = Style(color=meta_fg, bgcolor=bg)
         ext_text = obj.get("type", "")
-        if row_height == 3 and cell_len(ext_text) <= ext_w:
+        if row_height == 3 and _fast_cell_len(ext_text) <= ext_w:
             ext_line = ext_text if line_idx == 0 else ""
         else:
             wrapped_ext = _wrap_text_to_width(ext_text, max(1, ext_w))
@@ -840,7 +1090,7 @@ class VirtualObjectListView(VirtualListView):
         # Modified column (hidden in compact mode)
         if not compact and mod_w > 0:
             mod_text = obj.get("modified", "")
-            if row_height == 3 and cell_len(mod_text) <= mod_w:
+            if row_height == 3 and _fast_cell_len(mod_text) <= mod_w:
                 mod_line = mod_text if line_idx == 0 else ""
             else:
                 wrapped_mod = _wrap_text_to_width(mod_text, mod_w)
@@ -854,7 +1104,7 @@ class VirtualObjectListView(VirtualListView):
         if rem > 0:
             actual_size_w = min(size_w, rem)
             size_text = obj.get("size", "")
-            if row_height == 3 and cell_len(size_text) <= actual_size_w:
+            if row_height == 3 and _fast_cell_len(size_text) <= actual_size_w:
                 size_line = size_text if line_idx == 0 else ""
             else:
                 wrapped_size = _wrap_text_to_width(size_text, max(1, actual_size_w))
@@ -888,6 +1138,7 @@ class VirtualFilesPreview(VerticalScroll):
         ScrollView.watch_scroll_x(cast(ScrollView, self), old_value, new_value)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        self._cached_scroll_y = int(new_value)
         ScrollView.watch_scroll_y(cast(ScrollView, self), old_value, new_value)
 
     def _size_updated(
@@ -911,6 +1162,20 @@ class VirtualFilesPreview(VerticalScroll):
             self._format_entry(obj) for obj in selected_objects
         ]
         self._content_h = len(self._lines)
+        self._style_cache_key: str | None = None
+        self._style_cache: tuple[Style, Style] | None = None
+
+    def _get_styles(self) -> tuple[Style, Style]:
+        theme_name = (getattr(self.app, "theme", "") or "") if self.is_mounted else ""
+        if self._style_cache_key == theme_name and self._style_cache is not None:
+            return self._style_cache
+        variables = self.app.theme_variables if self.is_mounted else {}
+        bg = variables.get("surface", "#161b22")
+        fg = variables.get("foreground", "#c9d1d9")
+        styles = (Style(color=fg, bgcolor=bg), Style(bgcolor=bg))
+        self._style_cache_key = theme_name
+        self._style_cache = styles
+        return styles
 
     @staticmethod
     def _format_entry(obj: dict[str, Any]) -> str:
@@ -939,13 +1204,10 @@ class VirtualFilesPreview(VerticalScroll):
         width = self.scrollable_content_region.width or self.size.width
         if width <= 0:
             return Strip.blank(0)
-        variables = self.app.theme_variables if self.is_mounted else {}
-        bg = variables.get("surface", "#161b22")
-        fg = variables.get("foreground", "#c9d1d9")
-        pad_style = Style(bgcolor=bg)
+        text_style, pad_style = self._get_styles()
         abs_y = self.scroll_offset.y + y
         if 0 <= abs_y < len(self._lines):
             segments: list[Segment] = []
-            _append_cell(segments, self._lines[abs_y], width, Style(color=fg, bgcolor=bg), pad_style)
+            _append_cell(segments, self._lines[abs_y], width, text_style, pad_style)
             return Strip(segments, width)
         return Strip.blank(width, pad_style)

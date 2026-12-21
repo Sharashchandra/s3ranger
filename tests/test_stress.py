@@ -34,9 +34,15 @@ from s3ranger.gateways.cache import S3ListingCache, listing_cache
 from s3ranger.gateways.s3 import S3, S3_DELETE_BATCH_SIZE
 from s3ranger.gateways.transfer import TransferCancelledError, TransferProgress
 from s3ranger.ui.app import S3Ranger
-from s3ranger.ui.constants import BUCKET_LIST_PAGE_SIZE, OBJECT_LIST_PAGE_SIZE
+from s3ranger.ui.constants import (
+    BUCKET_LIST_PAGE_SIZE,
+    OBJECT_FILTER_MAX_MATCHES,
+    OBJECT_FILTER_SCAN_MAX_PAGES,
+    OBJECT_LIST_PAGE_SIZE,
+)
 from s3ranger.ui.modals.multi_delete_modal import MultiDeleteModal
 from s3ranger.ui.modals.multi_download_modal import MultiDownloadModal
+from s3ranger.ui.modals.object_info_modal import ObjectInfoModal
 from s3ranger.ui.modals.preview_modal import PreviewModal
 from s3ranger.ui.modals.rename_modal import RenameModal
 from s3ranger.ui.widgets.bucket_list import BucketList
@@ -888,3 +894,327 @@ def test_stress_concurrent_cache_and_transfer_progress_contention():
 
     assert cancelled_count >= 1
     assert cancel_prog.is_cancelled
+
+
+# ---------------------------------------------------------------------------
+# Category 6: Scalable Paginated Object Filtering Stress (Issue #67)
+# ---------------------------------------------------------------------------
+
+
+async def test_stress_paginated_streaming_filter_bounds_and_memory(monkeypatch):
+    """50,000-object paginated bucket: streaming scan bounds API pages, memory O(matches), O(1) restore."""
+    # 50 pages x 1,000 keys = 50,000 objects; only 1 sparse .parquet match every 2 pages (25 total).
+    def make_page(page_idx: int) -> dict:
+        files = [
+            {
+                "Key": (
+                    f"p{page_idx:02d}_match.parquet"
+                    if (i == 500 and page_idx % 2 == 0)
+                    else f"p{page_idx:02d}_noise_{i:04d}.log"
+                ),
+                "Size": 1024,
+                "LastModified": NOW,
+            }
+            for i in range(1_000)
+        ]
+        return {
+            "files": files,
+            "folders": [],
+            "continuation_token": f"tok-{page_idx + 1}" if page_idx < 49 else None,
+        }
+
+    fetched_tokens: list[str | None] = []
+
+    def paged_50k(**kw):
+        tok = kw.get("continuation_token")
+        fetched_tokens.append(tok)
+        page_idx = 0 if tok is None else int(tok.split("-")[1])
+        return make_page(page_idx)
+
+    monkeypatch.setattr(
+        S3,
+        "list_buckets",
+        Mock(return_value={"buckets": _make_buckets(1, "mega"), "continuation_token": None}),
+    )
+    monkeypatch.setattr(S3, "list_objects_for_prefix_paginated", Mock(side_effect=paged_50k))
+
+    application = app()
+    async with application.run_test(size=(120, 40)) as pilot:
+        ol = application.screen.query_one(ObjectList)
+        olv = ol.query_one(ListView)
+        ol.set_bucket("mega-00000")
+        await wait_until(pilot, lambda: not ol.is_loading and len(ol.objects) == 1_000)
+        assert ol.has_more_objects is True
+        await wait_until(
+            pilot,
+            lambda: ("mega-00000", "", "tok-1") not in ol._inflight_prefetches,
+        )
+
+        # Open filter, type *.parquet (zero S3 calls while typing), then press Enter.
+        await pilot.press("ctrl+f")
+        filter_input = ol.query_one("#object-filter-input", Input)
+        calls_before = len(fetched_tokens)
+        filter_input.value = "*.parquet"
+        await pilot.pause()
+        assert len(fetched_tokens) == calls_before
+
+        gc.collect()
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            mem_before, _ = tracemalloc.get_traced_memory()
+            await pilot.press("enter")
+            await wait_until(
+                pilot,
+                lambda: ol._filter_session is not None
+                and not ol._filter_session.is_scanning
+                and ol._filter_session.has_more,
+                timeout=10,
+            )
+            _, mem_peak = tracemalloc.get_traced_memory()
+            peak_delta_mb = (mem_peak - mem_before) / (1024 * 1024)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+        session = ol._filter_session
+        assert session is not None
+        assert session.mode == "streaming_scan"
+        # Step 1 must stop after at most OBJECT_FILTER_SCAN_MAX_PAGES (10) additional pages (never all 50!).
+        new_fetches = len(fetched_tokens) - calls_before
+        assert new_fetches <= OBJECT_FILTER_SCAN_MAX_PAGES
+        assert session.scanned_items == 11_000  # 1,000 seeded + 10 x 1,000 scanned
+        assert session.match_count == 6  # pages 0, 2, 4, 6, 8, 10
+        assert len(ol._all_loaded_files) == 1_000  # Base page remains completely unpolluted!
+        assert len(olv.children) == 0
+        assert peak_delta_mb < 20.0, (
+            f"Streaming scan allocated excessive memory ({peak_delta_mb:.1f} MB) for 6 matches"
+        )
+
+        # Esc restores the 1,000-object base page in O(1) with 0 extra S3 calls.
+        calls_before_esc = len(fetched_tokens)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert ol._filter_session is None
+        assert len(ol.objects) == 1_000
+        assert len(fetched_tokens) == calls_before_esc
+
+
+async def test_stress_prefix_pushdown_and_match_cap(monkeypatch):
+    """Verify S3 prefix pushdown skips unrelated keys and match-all scan stops cleanly at cap."""
+    monkeypatch.setattr("s3ranger.ui.widgets.object_list.OBJECT_FILTER_SCAN_MAX_PAGES", 25)
+    monkeypatch.setattr("s3ranger.ui.widgets.object_list.OBJECT_FILTER_SCAN_MATCH_BATCH", 25_000)
+
+    seen_prefixes: list[str] = []
+
+    def fake_s3(**kw):
+        pfx = kw.get("prefix", "")
+        tok = kw.get("continuation_token")
+        seen_prefixes.append(pfx)
+        page_idx = 0 if tok is None else int(tok.split("-")[1])
+        if pfx == "2026-03-":
+            return {
+                "files": [
+                    {
+                        "Key": f"2026-03-item_{i:03d}.{'parquet' if i % 4 == 0 else 'log'}",
+                        "Size": 64,
+                        "LastModified": NOW,
+                    }
+                    for i in range(100)
+                ],
+                "folders": [],
+                "continuation_token": None,
+            }
+        # Match-all stream returning 1,000 items/page across 20 pages (20,000 keys > 10,000 cap).
+        return {
+            "files": _make_files(1_000, f"p{page_idx:02d}_"),
+            "folders": [],
+            "continuation_token": f"tok-{page_idx + 1}" if page_idx < 19 else None,
+        }
+
+    monkeypatch.setattr(
+        S3,
+        "list_buckets",
+        Mock(return_value={"buckets": _make_buckets(1, "cap"), "continuation_token": None}),
+    )
+    monkeypatch.setattr(S3, "list_objects_for_prefix_paginated", Mock(side_effect=fake_s3))
+
+    application = app()
+    async with application.run_test(size=(120, 40)) as pilot:
+        ol = application.screen.query_one(ObjectList)
+        ol.set_bucket("cap-00000")
+        await wait_until(pilot, lambda: not ol.is_loading and len(ol.objects) == 1_000)
+
+        # 1. Prefix pushdown: 2026-03-*.parquet pushes "2026-03-" directly to S3.
+        await pilot.press("ctrl+f")
+        filter_input = ol.query_one("#object-filter-input", Input)
+        filter_input.value = "2026-03-*.parquet"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: ol._filter_session is not None
+            and not ol._filter_session.is_scanning
+            and not ol._filter_session.has_more,
+        )
+        assert "2026-03-" in seen_prefixes
+        assert ol._filter_session.match_count == 25
+
+        # 2. Match-all streaming scan halts cleanly at OBJECT_FILTER_MAX_MATCHES (10,000).
+        filter_input.value = "file_"
+        await pilot.pause()
+        await pilot.press("enter")
+        await wait_until(
+            pilot,
+            lambda: ol._filter_session is not None and not ol._filter_session.is_scanning,
+            timeout=10,
+        )
+        assert ol._filter_session.capped is True
+        assert ol._filter_session.match_count == OBJECT_FILTER_MAX_MATCHES
+        assert len(ol.query_one(ListView).children) == 0
+
+
+async def test_stress_filter_scan_cancellation_race_storm(monkeypatch):
+    """Fire 20 rapid filter scans with inverted latencies; final UI must match only the last query."""
+    monkeypatch.setattr(
+        S3,
+        "list_buckets",
+        Mock(return_value={"buckets": _make_buckets(1, "race"), "continuation_token": None}),
+    )
+
+    def delayed_s3(**kw):
+        pfx = kw.get("prefix", "")
+        if not pfx:
+            return {
+                "files": _make_files(10, "base_"),
+                "folders": [],
+                "continuation_token": "tok-more",
+            }
+        if pfx.startswith("q"):
+            idx = int(pfx[1:])
+            delay = max(0.0, (19 - idx) * 0.002)
+            if delay:
+                time.sleep(delay)
+            return {
+                "files": [{"Key": f"{pfx}_winner.txt", "Size": 10, "LastModified": NOW}],
+                "folders": [],
+                "continuation_token": None,
+            }
+        return {"files": [], "folders": [], "continuation_token": None}
+
+    monkeypatch.setattr(S3, "list_objects_for_prefix_paginated", Mock(side_effect=delayed_s3))
+
+    application = app()
+    async with application.run_test(size=(120, 40)) as pilot:
+        ol = application.screen.query_one(ObjectList)
+        ol.set_bucket("race-00000")
+        await wait_until(pilot, lambda: not ol.is_loading and len(ol.objects) == 10)
+        await pilot.press("ctrl+f")
+        filter_input = ol.query_one("#object-filter-input", Input)
+
+        for i in range(20):
+            q = f"^q{i}"
+            filter_input.value = q
+            ol.on_input_submitted(Input.Submitted(filter_input, q))
+
+        await wait_until(
+            pilot,
+            lambda: ol._filter_session is not None
+            and not ol._filter_session.is_scanning
+            and [o["key"] for o in ol.objects] == ["q19_winner.txt"],
+            timeout=5,
+        )
+        await pilot.pause(0.1)
+        assert [o["key"] for o in ol.objects] == ["q19_winner.txt"]
+        assert len(ol.query_one(ListView).children) == 0
+
+
+async def test_stress_10x_geometry_rendering_filtering_and_caches(monkeypatch):
+    """Guard 10x virtual geometry/rendering/filtering speedups and zero-call repeat caches."""
+    files_10k = _make_files(10_000, "item_")
+    monkeypatch.setattr(
+        S3,
+        "list_buckets",
+        Mock(return_value={"buckets": _make_buckets(1, "perf"), "continuation_token": None}),
+    )
+    obj_mock = Mock(
+        return_value={"files": files_10k, "folders": [], "continuation_token": None}
+    )
+    meta_mock = Mock(
+        return_value={
+            "content_length": 100,
+            "content_type": "text/plain",
+            "cache_control": "",
+            "etag": '"e1"',
+            "storage_class": "STANDARD",
+            "metadata": {},
+        }
+    )
+    tags_mock = Mock(return_value={"team": "core"})
+    preview_mock = Mock(return_value=b"line 1\nline 2\n" * 500)
+    monkeypatch.setattr(S3, "list_objects_for_prefix_paginated", obj_mock)
+    monkeypatch.setattr(S3, "get_object_metadata", meta_mock)
+    monkeypatch.setattr(S3, "get_object_tags", tags_mock)
+    monkeypatch.setattr(S3, "read_preview", preview_mock)
+
+    application = app()
+    async with application.run_test(size=(120, 40)) as pilot:
+        ol = application.screen.query_one(ObjectList)
+        olv = ol.query_one(VirtualObjectListView)
+        ol.set_bucket("perf-00000")
+        await wait_until(pilot, lambda: not ol.is_loading and len(ol.objects) == 10_000)
+
+        # 1. 10k geometry rebuild budget (< 10 ms un-instrumented)
+        t0 = time.perf_counter()
+        olv._rebuild_geometry()
+        geo_ms = (time.perf_counter() - t0) * 1000.0
+        assert olv.is_uniform_height is True
+        assert geo_ms < _budget_ms(10.0), f"10k geometry rebuild regressed: {geo_ms:.2f} ms"
+
+        # 2. 500 viewport frames (17,500 lines) render budget (< 150 ms un-instrumented)
+        t0 = time.perf_counter()
+        for frame in range(500):
+            base = (frame * 17) % 9900
+            for y in range(base, base + 35):
+                olv.render_line(y)
+        render_ms = (time.perf_counter() - t0) * 1000.0
+        assert render_ms < _budget_ms(150.0), (
+            f"500 viewport frames (17.5k lines) render regressed: {render_ms:.2f} ms"
+        )
+
+        # 3. 20x filter keystrokes on 10k objects budget (< 40 ms un-instrumented)
+        filter_input = ol.query_one("#object-filter-input", Input)
+        queries = [
+            "i", "it", "ite", "item", "item_", "item_0", "item_00", "item_001", "item_0012", "",
+            "9", "99", "999", "9999", "", "*.txt", "item_00*.txt", "item_001*.txt", "^item_001", "",
+        ]
+        t0 = time.perf_counter()
+        for q in queries:
+            filter_input.value = q
+            ol.on_input_changed(Input.Changed(filter_input, q))
+        filter_ms = (time.perf_counter() - t0) * 1000.0
+        assert filter_ms < _budget_ms(40.0), (
+            f"20x filter keystrokes on 10k items regressed: {filter_ms:.2f} ms"
+        )
+
+        # 4. Repeat ObjectInfoModal and PreviewModal hit cache with 0 extra S3 calls
+        for _ in range(2):
+            m = ObjectInfoModal("perf-00000", "item_00000.txt")
+            application.push_screen(m)
+            await application.workers.wait_for_complete()
+            await pilot.pause()
+            m.dismiss(False)
+            await pilot.pause()
+        assert meta_mock.call_count == 1
+        assert tags_mock.call_count == 1
+
+        for _ in range(2):
+            p = PreviewModal("perf-00000", "item_00000.txt")
+            application.push_screen(p)
+            await application.workers.wait_for_complete()
+            await pilot.pause()
+            p.dismiss(None)
+            await pilot.pause()
+        assert preview_mock.call_count == 1

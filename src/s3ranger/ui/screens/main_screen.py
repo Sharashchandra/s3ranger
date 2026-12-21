@@ -80,10 +80,11 @@ class MainScreen(Screen):
         try:
             bucket_list_view = bucket_list.query_one("#bucket-list-view", ListView)
             object_list_view = object_list.query_one("#object-list", ListView)
+            object_filter_input = object_list.query_one("#object-filter-input")
 
             if bucket_list_view.has_focus:
                 focused_widget = "bucket_list"
-            elif object_list_view.has_focus:
+            elif object_list_view.has_focus or object_filter_input.has_focus:
                 focused_widget = "object_list"
         except Exception:
             # Fallback to widget-level focus check
