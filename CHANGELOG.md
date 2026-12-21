@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-21
 
 ### Added
 
@@ -132,6 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Persistent configuration via `~/.s3ranger.config` and `s3ranger configure`, plus `--version` CLI flag and Help modal (`Ctrl+h` / `F1`)
 - Multiple UI themes (GitHub Dark, Dracula, Solarized, Sepia)
 
+[1.6.0]: https://github.com/Sharashchandra/s3ranger/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Sharashchandra/s3ranger/compare/b456903...v1.5.0
 [1.4.0]: https://github.com/Sharashchandra/s3ranger/compare/v1.3.0...b456903
 [1.3.0]: https://github.com/Sharashchandra/s3ranger/compare/v1.2.1...v1.3.0
